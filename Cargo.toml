@@ -1,10 +1,15 @@
 [package]
-authors = ["Davide Di Carlo <daddinuz@gmail.com>"]
-description = "A heap-allocated, fixed-capacity, variable-size array, no_std compatible."
 name = "cap_vec"
 version = "0.2.0"
 edition = "2024"
+rust-version = "1.85.1"
+authors = ["Davide Di Carlo <daddinuz@gmail.com>"]
+description = "A no_std heap-allocated vector with fixed compile-time capacity."
 license = "MIT"
-keywords = ["array", "collections", "list", "vec", "heap"]
-rust-version = "1.85"
+readme = "README.md"
 repository = "https://github.com/daddinuz/cap_vec"
+homepage = "https://github.com/daddinuz/cap_vec"
+documentation = "https://docs.rs/cap_vec"
+keywords = ["array", "collections", "list", "vec", "heap"]
+categories = ["data-structures", "memory-management", "no-std"]
+include = ["Cargo.toml", "LICENSE", "README.md", "src/**/*.rs"]

@@ -1,16 +1,30 @@
 #![no_std]
 
-//! A **heap-allocated**, **fixed-capacity**, **variable-size** array, `no_std` compatible.
+//! A heap-allocated, fixed-capacity vector for `no_std` environments.
 //!
-//! `CapVec<T, N>` is a heap-allocated container that stores up to `N` elements
-//! of type `T` contiguously in memory.
-//! Unlike [`Vec`], the capacity is **fixed at compile-time**, and cannot grow.
-//! However, its length (`len`) can vary dynamically up to `N`.
+//! [`CapVec<T, N>`](CapVec) stores up to `N` values of type `T` contiguously in
+//! a heap allocation. Unlike [`alloc::vec::Vec`], its capacity is fixed at
+//! compile time and never grows after construction. Its logical length can still
+//! change dynamically from `0` to `N`.
 //!
-//! This type is ideal for cases where:
-//! - You're working in `no_std` environments.
-//! - You want a `Vec`-like API but need deterministic capacity.
-//! - You prefer heap allocation over stack-based fixed arrays like `[T; N]`.
+//! This is useful when a fixed upper bound is part of the program design, but a
+//! stack-allocated `[T; N]` would be too large or too inflexible. The crate uses
+//! `alloc` and is compatible with `#![no_std]` targets that provide a global
+//! allocator.
+//!
+//! # Allocation model
+//!
+//! `CapVec::new` creates an empty vector without allocating. The backing buffer
+//! is allocated on the first successful [`push`](CapVec::push),
+//! [`insert`](CapVec::insert), or when constructing from a full array. The
+//! allocation is for exactly `N` elements and is reused by operations such as
+//! [`clear`](CapVec::clear).
+//!
+//! # Capacity
+//!
+//! Capacity is encoded in the const generic parameter `N`. Operations that would
+//! exceed the capacity return the provided element instead of reallocating.
+//! `CapVec<T, 0>` is valid and can never hold an element.
 //!
 //! ```rust
 //! use cap_vec::CapVec;
@@ -46,12 +60,21 @@ use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut, Range};
 use core::slice::{Iter, IterMut};
 
-/// A heap-allocated, fixed-capacity, variable-size array.
+/// A heap-allocated vector with compile-time fixed capacity.
 ///
-/// `CapVec` is similar to [`Vec`], except:
-/// - The **capacity** is fixed and known at compile time.
-/// - No reallocation or growth occurs once the capacity is reached.
-/// - The internal buffer is allocated on the **heap** and initialized lazily.
+/// `CapVec<T, N>` behaves like a small subset of [`alloc::vec::Vec`] with one
+/// important difference: its capacity is the const generic `N`, and it never
+/// reallocates to grow beyond that capacity.
+///
+/// The backing allocation is lazy for empty vectors created with [`new`](Self::new).
+/// Once allocated, the buffer remains available until the vector is dropped.
+/// Calling [`clear`](Self::clear) removes the initialized elements but keeps the
+/// allocation for later reuse.
+///
+/// The initialized prefix can be viewed as a slice through [`as_slice`](Self::as_slice),
+/// [`as_mut_slice`](Self::as_mut_slice), or the [`Deref`] implementations. Slice
+/// methods such as [`first`](slice::first), [`last`](slice::last), and
+/// [`get`](slice::get) are therefore available directly on `CapVec`.
 #[derive(Default)]
 pub struct CapVec<T, const N: usize> {
     len: usize,
@@ -132,7 +155,9 @@ where
 
 impl<T, const N: usize> CapVec<T, N> {
     /// Creates a new, empty `CapVec` with capacity `N`.
+    ///
     /// The internal buffer is not allocated until an element is inserted.
+    /// This makes `new` cheap even when `N` is large.
     ///
     /// ```
     /// use cap_vec::CapVec;
@@ -146,8 +171,17 @@ impl<T, const N: usize> CapVec<T, N> {
         Self { len: 0, buf: None }
     }
 
-    /// Extends the `CapVec` with elements from an iterator, up to its capacity.
-    /// Returns the remaining iterator once the vector is full or the iterator ends.
+    /// Extends the vector with elements from an iterator until the vector is full
+    /// or the iterator is exhausted.
+    ///
+    /// The returned iterator is the same iterator after the consumed prefix has
+    /// been removed. If the vector reaches capacity before the source iterator is
+    /// exhausted, the next call to `next` on the returned iterator yields the
+    /// first uninserted element.
+    ///
+    /// This is an inherent method, not an implementation of [`Extend`], because
+    /// it reports the unconsumed tail instead of silently discarding or panicking
+    /// when capacity is reached.
     ///
     /// ```
     /// use cap_vec::CapVec;
@@ -174,8 +208,13 @@ impl<T, const N: usize> CapVec<T, N> {
         iter
     }
 
-    /// Appends an element to the end of the collection.
-    /// Returns `Ok(())` on success, or `Err(element)` if the vector is already full.
+    /// Appends an element to the end of the vector.
+    ///
+    /// Returns `Ok(())` when the element was inserted. Returns `Err(element)`
+    /// unchanged if the vector is already at capacity.
+    ///
+    /// A successful first push allocates the backing buffer when the vector was
+    /// created with [`new`](Self::new).
     ///
     /// ```
     /// use cap_vec::CapVec;
@@ -202,12 +241,11 @@ impl<T, const N: usize> CapVec<T, N> {
         Ok(())
     }
 
-    /// Inserts an element at the given index, shifting subsequent elements to the right.
-    /// Returns `Err(element)` if the index is out of bounds or the vector is full.
+    /// Inserts an element at `index`, shifting all following elements one slot to
+    /// the right.
     ///
-    /// # Safety
-    /// This function performs unchecked memory writes internally,
-    /// but all unsafe operations are encapsulated safely.
+    /// Inserting at `len` is equivalent to [`push`](Self::push). Returns
+    /// `Err(element)` if `index > len` or if the vector is already full.
     ///
     /// ```
     /// use cap_vec::CapVec;
@@ -237,7 +275,10 @@ impl<T, const N: usize> CapVec<T, N> {
         Ok(())
     }
 
-    /// Removes the last element and returns it, or `None` if the vector is empty.
+    /// Removes the last element and returns it.
+    ///
+    /// Returns `None` when the vector is empty. Popping the last element does not
+    /// free the backing allocation.
     ///
     /// ```
     /// use cap_vec::CapVec;
@@ -263,8 +304,11 @@ impl<T, const N: usize> CapVec<T, N> {
         Some(element)
     }
 
-    /// Removes and returns the element at the given index, shifting subsequent elements left.
-    /// Returns `None` if the index is out of bounds.
+    /// Removes and returns the element at `index`, shifting all following
+    /// elements one slot to the left.
+    ///
+    /// Returns `None` if `index` is out of bounds. The backing allocation, if
+    /// present, is retained for later insertions.
     ///
     /// ```
     /// use cap_vec::CapVec;
@@ -297,22 +341,29 @@ impl<T, const N: usize> CapVec<T, N> {
         Some(element)
     }
 
-    /// Returns a shared slice over the initialized portion of the buffer.
+    /// Returns a shared slice of all initialized elements.
+    ///
+    /// The slice length is always equal to [`len`](Self::len).
     pub fn as_slice(&self) -> &[T] {
         self.deref()
     }
 
-    /// Returns a mutable slice over the initialized portion of the buffer.
+    /// Returns a mutable slice of all initialized elements.
+    ///
+    /// Mutating the returned slice can change element values and order, but it
+    /// cannot change the vector length or capacity.
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         self.deref_mut()
     }
 
-    /// Returns the compile-time capacity of the vector.
+    /// Returns the fixed capacity `N`.
+    ///
+    /// This value is known at compile time and never changes.
     pub const fn capacity(&self) -> usize {
         N
     }
 
-    /// Returns the current number of initialized elements.
+    /// Returns the number of initialized elements currently in the vector.
     pub const fn len(&self) -> usize {
         self.len
     }
@@ -322,24 +373,24 @@ impl<T, const N: usize> CapVec<T, N> {
         self.len == 0
     }
 
-    /// Removes the subslice indicated by the given range from the vector,
-    /// returning a double-ended iterator over the removed subslice.
+    /// Removes the elements in `range`, returning an iterator over the removed
+    /// elements.
     ///
-    /// If the iterator is dropped before being fully consumed,
-    /// it drops the remaining removed elements.
+    /// The returned [`Drain`] is double-ended, so removed elements can be
+    /// consumed from either side. If the iterator is dropped before being fully
+    /// consumed, it drops the remaining removed elements and moves the original
+    /// tail back into place.
     ///
-    /// The returned iterator keeps a mutable borrow on the vector to optimize
-    /// its implementation.
+    /// While the iterator exists, it keeps a mutable borrow of the vector.
     ///
     /// # Panics
     ///
-    /// Panics if the starting point is greater than the end point or if
-    /// the end point is greater than the length of the vector.
+    /// Panics if `range.start > range.end` or if `range.end > self.len()`.
     ///
     /// # Leaking
     ///
     /// If the returned iterator goes out of scope without being dropped (due to
-    /// [`mem::forget`], for example), the vector may have lost and leaked
+    /// [`core::mem::forget`], for example), the vector may have lost and leaked
     /// elements arbitrarily, including elements outside the range.
     ///
     /// # Examples
@@ -392,7 +443,9 @@ impl<T, const N: usize> CapVec<T, N> {
     }
 
     /// Drops all elements and resets the vector to an empty state.
-    /// The capacity remains allocated.
+    ///
+    /// The backing allocation remains available for later reuse. If an element's
+    /// destructor panics and the panic is caught, the vector is still left empty.
     ///
     /// ```
     /// use cap_vec::CapVec;
@@ -582,8 +635,24 @@ impl<T, const N: usize> Drop for CapVec<T, N> {
     }
 }
 
-// ---
-
+/// An iterator over elements removed by [`CapVec::drain`].
+///
+/// `Drain` owns the removed elements as they are yielded. Dropping the iterator
+/// drops any removed elements that have not yet been yielded, restores the
+/// original tail of the vector, and updates the vector length.
+///
+/// The iterator borrows the source vector mutably for its entire lifetime, so
+/// the vector cannot be used again until the `Drain` is dropped.
+///
+/// ```
+/// use cap_vec::CapVec;
+///
+/// let mut values = CapVec::from([1, 2, 3, 4]);
+/// let removed: Vec<_> = values.drain(1..3).rev().collect();
+///
+/// assert_eq!(removed, [3, 2]);
+/// assert_eq!(values.as_slice(), &[1, 4]);
+/// ```
 pub struct Drain<'a, T, const N: usize> {
     leftover_range: Range<usize>,
     drop_range: Range<usize>,
@@ -666,8 +735,24 @@ impl<T, const N: usize> Drop for Drain<'_, T, N> {
     }
 }
 
-// ---
-
+/// A consuming iterator over a [`CapVec`].
+///
+/// This iterator owns the vector's backing allocation and yields initialized
+/// elements by value. Elements can be consumed from the front with
+/// [`Iterator::next`] or from the back with [`DoubleEndedIterator::next_back`].
+/// Any elements left in the iterator are dropped when the iterator is dropped.
+///
+/// ```
+/// use cap_vec::CapVec;
+///
+/// let values = CapVec::from(["a", "b", "c"]);
+/// let mut iter = values.into_iter();
+///
+/// assert_eq!(iter.next(), Some("a"));
+/// assert_eq!(iter.next_back(), Some("c"));
+/// assert_eq!(iter.next(), Some("b"));
+/// assert_eq!(iter.next(), None);
+/// ```
 pub struct IntoIter<T, const N: usize> {
     buf: Option<Box<[MaybeUninit<T>; N]>>,
     alive: Range<usize>,
