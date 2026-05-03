@@ -606,23 +606,44 @@ impl<T, const N: usize> ExactSizeIterator for Drain<'_, T, N> {
 
 impl<T, const N: usize> Drop for Drain<'_, T, N> {
     fn drop(&mut self) {
-        if let Some(buf) = self.vec.buf.as_mut() {
-            for index in self.leftover_range.clone() {
-                unsafe { buf[index].assume_init_drop() };
-            }
+        struct Guard<'a, T, const N: usize> {
+            vec: &'a mut CapVec<T, N>,
+            drop_range: Range<usize>,
+            original_len: usize,
+        }
 
-            let ptr = buf.as_mut_ptr();
+        impl<T, const N: usize> Drop for Guard<'_, T, N> {
+            fn drop(&mut self) {
+                if let Some(buf) = self.vec.buf.as_mut() {
+                    let ptr = buf.as_mut_ptr();
 
-            unsafe {
-                core::ptr::copy(
-                    ptr.add(self.drop_range.end),
-                    ptr.add(self.drop_range.start),
-                    self.original_len - self.drop_range.end,
-                );
+                    unsafe {
+                        core::ptr::copy(
+                            ptr.add(self.drop_range.end),
+                            ptr.add(self.drop_range.start),
+                            self.original_len - self.drop_range.end,
+                        );
+                    }
+                }
+
+                self.vec.len = self.original_len - self.drop_range.len();
             }
         }
 
-        self.vec.len = self.original_len - self.drop_range.len();
+        let guard = Guard {
+            vec: self.vec,
+            drop_range: self.drop_range.clone(),
+            original_len: self.original_len,
+        };
+
+        if let Some(buf) = guard.vec.buf.as_mut() {
+            unsafe {
+                core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(
+                    buf.as_mut_ptr().add(self.leftover_range.start) as *mut T,
+                    self.leftover_range.len(),
+                ));
+            }
+        }
     }
 }
 
@@ -1331,6 +1352,57 @@ mod tests {
         assert_eq!(iter.next(), Some(Box::new(2)));
 
         assert_eq!(iter.len(), 2);
+    }
+
+    #[test]
+    fn test_drain_restores_tail_when_dropping_drained_element_panics() {
+        struct PanicOnDrop {
+            id: usize,
+            alive: Rc<Cell<usize>>,
+            has_panicked: Rc<Cell<bool>>,
+        }
+
+        impl PanicOnDrop {
+            fn new(id: usize, alive: Rc<Cell<usize>>, has_panicked: Rc<Cell<bool>>) -> Self {
+                alive.set(alive.get() + 1);
+                Self {
+                    id,
+                    alive,
+                    has_panicked,
+                }
+            }
+        }
+
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                self.alive.set(self.alive.get() - 1);
+
+                if self.id == 1 && !self.has_panicked.replace(true) {
+                    panic!("intentional drain drop panic");
+                }
+            }
+        }
+
+        let alive = Rc::new(Cell::new(0));
+        let has_panicked = Rc::new(Cell::new(false));
+        let mut sut = CapVec::<_, 4>::from([
+            PanicOnDrop::new(0, Rc::clone(&alive), Rc::clone(&has_panicked)),
+            PanicOnDrop::new(1, Rc::clone(&alive), Rc::clone(&has_panicked)),
+            PanicOnDrop::new(2, Rc::clone(&alive), Rc::clone(&has_panicked)),
+            PanicOnDrop::new(3, Rc::clone(&alive), Rc::clone(&has_panicked)),
+        ]);
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            drop(sut.drain(1..3));
+        }));
+
+        assert!(result.is_err());
+        assert_eq!(sut.len(), 2);
+        assert_eq!(
+            sut.iter().map(|element| element.id).collect::<Vec<_>>(),
+            [0, 3]
+        );
+        assert_eq!(alive.get(), 2);
     }
 
     #[test]
