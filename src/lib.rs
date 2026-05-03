@@ -37,7 +37,9 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+use alloc::alloc::{alloc, handle_alloc_error};
 use alloc::boxed::Box;
+use core::alloc::Layout;
 use core::hash::Hash;
 use core::iter::FusedIterator;
 use core::mem::MaybeUninit;
@@ -56,11 +58,32 @@ pub struct CapVec<T, const N: usize> {
     buf: Option<Box<[MaybeUninit<T>; N]>>,
 }
 
+fn new_uninit_buffer<T, const N: usize>() -> Box<[MaybeUninit<T>; N]> {
+    if core::mem::size_of::<[MaybeUninit<T>; N]>() == 0 {
+        return Box::new([const { MaybeUninit::uninit() }; N]);
+    }
+
+    let layout = Layout::new::<[MaybeUninit<T>; N]>();
+    let ptr = unsafe { alloc(layout) };
+
+    if ptr.is_null() {
+        handle_alloc_error(layout);
+    }
+
+    unsafe { Box::from_raw(ptr as *mut [MaybeUninit<T>; N]) }
+}
+
 impl<T, const N: usize> From<[T; N]> for CapVec<T, N> {
     fn from(value: [T; N]) -> Self {
+        let mut elements = new_uninit_buffer();
+
+        elements.iter_mut().zip(value).for_each(|(dest, source)| {
+            dest.write(source);
+        });
+
         Self {
-            len: value.len(),
-            buf: Some(Box::new(value.map(MaybeUninit::new))),
+            len: N,
+            buf: Some(elements),
         }
     }
 }
@@ -73,7 +96,7 @@ where
         Self {
             len: self.len,
             buf: (!self.is_empty()).then(|| {
-                let mut elements = Box::new([const { MaybeUninit::uninit() }; N]);
+                let mut elements = new_uninit_buffer();
 
                 struct Guard<'a, T> {
                     elements: &'a mut [MaybeUninit<T>],
@@ -167,10 +190,7 @@ impl<T, const N: usize> CapVec<T, N> {
             return Err(element);
         }
 
-        let ptr = self
-            .buf
-            .get_or_insert_with(|| Box::new([const { MaybeUninit::uninit() }; N]))
-            .as_mut_ptr();
+        let ptr = self.buf.get_or_insert_with(new_uninit_buffer).as_mut_ptr();
 
         unsafe {
             // Write the new element at the specified index
@@ -202,10 +222,7 @@ impl<T, const N: usize> CapVec<T, N> {
             return Err(element);
         }
 
-        let ptr = self
-            .buf
-            .get_or_insert_with(|| Box::new([const { MaybeUninit::uninit() }; N]))
-            .as_mut_ptr();
+        let ptr = self.buf.get_or_insert_with(new_uninit_buffer).as_mut_ptr();
 
         unsafe {
             // Shift elements starting from the index to the right
