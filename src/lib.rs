@@ -429,10 +429,12 @@ impl<T, const N: usize> IntoIterator for CapVec<T, N> {
     type IntoIter = IntoIter<T, N>;
 
     fn into_iter(mut self) -> Self::IntoIter {
+        let len = self.len;
         match self.buf.take() {
             None => IntoIter::default(),
             Some(buf) => IntoIter {
-                inner: buf.into_iter().take(self.len),
+                buf: Some(buf),
+                alive: 0..len,
             },
         }
     }
@@ -650,14 +652,27 @@ impl<T, const N: usize> Drop for Drain<'_, T, N> {
 // ---
 
 pub struct IntoIter<T, const N: usize> {
-    inner: core::iter::Take<core::array::IntoIter<MaybeUninit<T>, N>>,
+    buf: Option<Box<[MaybeUninit<T>; N]>>,
+    alive: Range<usize>,
 }
 
 impl<T, const N: usize> Default for IntoIter<T, N> {
     fn default() -> Self {
         Self {
-            inner: [const { MaybeUninit::uninit() }; N].into_iter().take(0),
+            buf: None,
+            alive: 0..0,
         }
+    }
+}
+
+impl<T, const N: usize> IntoIter<T, N> {
+    fn as_slice(&self) -> &[T] {
+        self.buf.as_ref().map_or(&[], |buf| unsafe {
+            core::slice::from_raw_parts(
+                buf.as_ptr().add(self.alive.start) as *const T,
+                self.alive.len(),
+            )
+        })
     }
 }
 
@@ -666,9 +681,7 @@ where
     T: core::fmt::Debug,
 {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("IntoIter")
-            .field("inner", &self.inner)
-            .finish()
+        f.debug_tuple("IntoIter").field(&self.as_slice()).finish()
     }
 }
 
@@ -676,17 +689,21 @@ impl<T, const N: usize> Iterator for IntoIter<T, N> {
     type Item = T;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|e| unsafe { e.assume_init() })
+        let index = self.alive.next()?;
+        debug_assert!(self.buf.is_some());
+        Some(unsafe { self.buf.as_mut().unwrap_unchecked()[index].assume_init_read() })
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
+        self.alive.size_hint()
     }
 }
 
 impl<T, const N: usize> DoubleEndedIterator for IntoIter<T, N> {
     fn next_back(&mut self) -> Option<Self::Item> {
-        self.inner.next_back().map(|e| unsafe { e.assume_init() })
+        let index = self.alive.next_back()?;
+        debug_assert!(self.buf.is_some());
+        Some(unsafe { self.buf.as_mut().unwrap_unchecked()[index].assume_init_read() })
     }
 }
 
@@ -694,14 +711,19 @@ impl<T, const N: usize> FusedIterator for IntoIter<T, N> {}
 
 impl<T, const N: usize> ExactSizeIterator for IntoIter<T, N> {
     fn len(&self) -> usize {
-        self.inner.len()
+        self.alive.len()
     }
 }
 
 impl<T, const N: usize> Drop for IntoIter<T, N> {
     fn drop(&mut self) {
-        for mut element in self.inner.by_ref() {
-            unsafe { element.assume_init_drop() };
+        if let Some(buf) = self.buf.as_mut() {
+            unsafe {
+                core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(
+                    buf.as_mut_ptr().add(self.alive.start) as *mut T,
+                    self.alive.len(),
+                ));
+            }
         }
     }
 }
@@ -1834,6 +1856,51 @@ mod tests {
 
         // ensure memory gets release correctly
         core::mem::drop(sut);
+    }
+
+    #[test]
+    fn test_into_iter_drops_remaining_elements_when_drop_panics() {
+        struct PanicOnDrop {
+            id: usize,
+            alive: Rc<Cell<usize>>,
+            has_panicked: Rc<Cell<bool>>,
+        }
+
+        impl PanicOnDrop {
+            fn new(id: usize, alive: Rc<Cell<usize>>, has_panicked: Rc<Cell<bool>>) -> Self {
+                alive.set(alive.get() + 1);
+                Self {
+                    id,
+                    alive,
+                    has_panicked,
+                }
+            }
+        }
+
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                self.alive.set(self.alive.get() - 1);
+
+                if self.id == 0 && !self.has_panicked.replace(true) {
+                    panic!("intentional into_iter drop panic");
+                }
+            }
+        }
+
+        let alive = Rc::new(Cell::new(0));
+        let has_panicked = Rc::new(Cell::new(false));
+        let base = CapVec::<_, 3>::from([
+            PanicOnDrop::new(0, Rc::clone(&alive), Rc::clone(&has_panicked)),
+            PanicOnDrop::new(1, Rc::clone(&alive), Rc::clone(&has_panicked)),
+            PanicOnDrop::new(2, Rc::clone(&alive), Rc::clone(&has_panicked)),
+        ]);
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            drop(base.into_iter());
+        }));
+
+        assert!(result.is_err());
+        assert_eq!(alive.get(), 0);
     }
 
     #[test]
