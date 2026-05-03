@@ -34,6 +34,8 @@
 //! ```
 
 extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 use alloc::boxed::Box;
 use core::hash::Hash;
@@ -72,12 +74,32 @@ where
             len: self.len,
             buf: (!self.is_empty()).then(|| {
                 let mut elements = Box::new([const { MaybeUninit::uninit() }; N]);
-                elements
-                    .iter_mut()
-                    .zip(self.as_slice())
-                    .for_each(|(dest, source)| {
-                        dest.write(source.clone());
-                    });
+
+                struct Guard<'a, T> {
+                    elements: &'a mut [MaybeUninit<T>],
+                    initialized: usize,
+                }
+
+                impl<T> Drop for Guard<'_, T> {
+                    fn drop(&mut self) {
+                        self.elements[..self.initialized]
+                            .iter_mut()
+                            .for_each(|element| unsafe { element.assume_init_drop() });
+                    }
+                }
+
+                let mut guard = Guard {
+                    elements: elements.as_mut_slice(),
+                    initialized: 0,
+                };
+
+                for source in self.as_slice() {
+                    guard.elements[guard.initialized].write(source.clone());
+                    guard.initialized += 1;
+                }
+
+                guard.initialized = 0;
+                drop(guard);
 
                 elements
             }),
@@ -662,7 +684,11 @@ impl<T, const N: usize> Drop for IntoIter<T, N> {
 #[cfg(test)]
 mod tests {
     use alloc::boxed::Box;
+    use alloc::rc::Rc;
     use alloc::vec::Vec;
+    use core::cell::Cell;
+    use core::panic::AssertUnwindSafe;
+    use std::panic::catch_unwind;
 
     use super::CapVec;
 
@@ -736,6 +762,58 @@ mod tests {
             &[],
             "Clone contents must remain unaffected after modifying original"
         );
+    }
+
+    #[test]
+    fn test_clone_drops_initialized_elements_when_later_clone_panics() {
+        struct PanicOnSecondClone {
+            alive: Rc<Cell<usize>>,
+            clone_calls: Rc<Cell<usize>>,
+        }
+
+        impl PanicOnSecondClone {
+            fn new(alive: Rc<Cell<usize>>, clone_calls: Rc<Cell<usize>>) -> Self {
+                alive.set(alive.get() + 1);
+                Self { alive, clone_calls }
+            }
+        }
+
+        impl Clone for PanicOnSecondClone {
+            fn clone(&self) -> Self {
+                let clone_calls = self.clone_calls.get() + 1;
+                self.clone_calls.set(clone_calls);
+
+                if clone_calls == 2 {
+                    panic!("intentional clone panic");
+                }
+
+                self.alive.set(self.alive.get() + 1);
+                Self {
+                    alive: Rc::clone(&self.alive),
+                    clone_calls: Rc::clone(&self.clone_calls),
+                }
+            }
+        }
+
+        impl Drop for PanicOnSecondClone {
+            fn drop(&mut self) {
+                self.alive.set(self.alive.get() - 1);
+            }
+        }
+
+        let alive = Rc::new(Cell::new(0));
+        let clone_calls = Rc::new(Cell::new(0));
+        let base = CapVec::<_, 2>::from([
+            PanicOnSecondClone::new(Rc::clone(&alive), Rc::clone(&clone_calls)),
+            PanicOnSecondClone::new(Rc::clone(&alive), Rc::clone(&clone_calls)),
+        ]);
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let _ = base.clone();
+        }));
+
+        assert!(result.is_err());
+        assert_eq!(alive.get(), 2);
     }
 
     #[test]
