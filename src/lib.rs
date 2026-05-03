@@ -386,13 +386,17 @@ impl<T, const N: usize> CapVec<T, N> {
     /// assert!(v.is_empty());
     /// ```
     pub fn clear(&mut self) {
-        if let Some(slice) = self.buf.as_mut() {
-            slice[..self.len]
-                .iter_mut()
-                .for_each(|e| unsafe { e.assume_init_drop() });
-        }
-
+        let len = self.len;
         self.len = 0;
+
+        if let Some(buf) = self.buf.as_mut() {
+            unsafe {
+                core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(
+                    buf.as_mut_ptr() as *mut T,
+                    len,
+                ));
+            }
+        }
     }
 }
 
@@ -911,6 +915,50 @@ mod tests {
             &["c".into()],
             "CapVec should accept new elements after clear()"
         );
+    }
+
+    #[test]
+    fn test_clear_resets_len_before_dropping_elements() {
+        struct PanicOnDrop {
+            alive: Rc<Cell<usize>>,
+            has_panicked: Rc<Cell<bool>>,
+        }
+
+        impl PanicOnDrop {
+            fn new(alive: Rc<Cell<usize>>, has_panicked: Rc<Cell<bool>>) -> Self {
+                alive.set(alive.get() + 1);
+                Self {
+                    alive,
+                    has_panicked,
+                }
+            }
+        }
+
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                self.alive.set(self.alive.get() - 1);
+
+                if !self.has_panicked.replace(true) {
+                    panic!("intentional drop panic");
+                }
+            }
+        }
+
+        let alive = Rc::new(Cell::new(0));
+        let has_panicked = Rc::new(Cell::new(false));
+        let mut sut = CapVec::<_, 3>::from([
+            PanicOnDrop::new(Rc::clone(&alive), Rc::clone(&has_panicked)),
+            PanicOnDrop::new(Rc::clone(&alive), Rc::clone(&has_panicked)),
+            PanicOnDrop::new(Rc::clone(&alive), Rc::clone(&has_panicked)),
+        ]);
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            sut.clear();
+        }));
+
+        assert!(result.is_err());
+        assert!(sut.is_empty());
+        assert_eq!(alive.get(), 0);
     }
 
     #[test]
