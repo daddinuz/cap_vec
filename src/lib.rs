@@ -1068,7 +1068,7 @@ mod tests {
         assert_eq!(sut.len(), 0);
         assert_eq!(sut.as_slice(), []);
 
-        let mut leftover = sut.extend(core::iter::repeat(()).take(2));
+        let mut leftover = sut.extend(core::iter::repeat_n((), 2));
         assert_eq!(leftover.next(), None);
 
         assert!(!sut.is_empty());
@@ -1098,14 +1098,14 @@ mod tests {
         assert_eq!(sut.len(), 0);
         assert_eq!(sut.as_slice(), []);
 
-        let mut leftover = sut.extend(core::iter::repeat(()).take(3));
+        let mut leftover = sut.extend(core::iter::repeat_n((), 3));
         assert_eq!(leftover.next(), None);
 
         assert!(!sut.is_empty());
         assert_eq!(sut.len(), 3);
         assert_eq!(sut.as_slice(), [(); 3]);
 
-        let mut leftover = sut.extend(core::iter::repeat(()).take(3));
+        let mut leftover = sut.extend(core::iter::repeat_n((), 3));
         assert_eq!(leftover.next(), None);
 
         assert!(!sut.is_empty());
@@ -1143,29 +1143,29 @@ mod tests {
         assert!(sut.is_empty());
 
         assert_eq!(Ok(()), sut.insert(0, 10));
-        assert_eq!(sut.get(0), Some(&10));
+        assert_eq!(sut.first(), Some(&10));
         assert_eq!(sut.len(), 1);
 
         assert_eq!(Ok(()), sut.insert(1, 15));
-        assert_eq!(sut.get(0), Some(&10));
+        assert_eq!(sut.first(), Some(&10));
         assert_eq!(sut.get(1), Some(&15));
         assert_eq!(sut.len(), 2);
 
         assert_eq!(Ok(()), sut.insert(0, 5));
-        assert_eq!(sut.get(0), Some(&5));
+        assert_eq!(sut.first(), Some(&5));
         assert_eq!(sut.get(1), Some(&10));
         assert_eq!(sut.get(2), Some(&15));
         assert_eq!(sut.len(), 3);
 
         assert_eq!(Ok(()), sut.insert(3, 20));
-        assert_eq!(sut.get(0), Some(&5));
+        assert_eq!(sut.first(), Some(&5));
         assert_eq!(sut.get(1), Some(&10));
         assert_eq!(sut.get(2), Some(&15));
         assert_eq!(sut.get(3), Some(&20));
         assert_eq!(sut.len(), 4);
 
         assert_eq!(Ok(()), sut.insert(2, 13));
-        assert_eq!(sut.get(0), Some(&5));
+        assert_eq!(sut.first(), Some(&5));
         assert_eq!(sut.get(1), Some(&10));
         assert_eq!(sut.get(2), Some(&13));
         assert_eq!(sut.get(3), Some(&15));
@@ -1173,7 +1173,7 @@ mod tests {
         assert_eq!(sut.len(), 5);
 
         assert_eq!(Ok(()), sut.insert(4, 17));
-        assert_eq!(sut.get(0), Some(&5));
+        assert_eq!(sut.first(), Some(&5));
         assert_eq!(sut.get(1), Some(&10));
         assert_eq!(sut.get(2), Some(&13));
         assert_eq!(sut.get(3), Some(&15));
@@ -1234,7 +1234,7 @@ mod tests {
 
         assert_eq!(sut.remove(2), Some(2));
         assert_eq!(sut.len(), 5);
-        assert_eq!(sut.get(0), Some(&0));
+        assert_eq!(sut.first(), Some(&0));
         assert_eq!(sut.get(1), Some(&1));
         assert_eq!(sut.get(2), Some(&3));
         assert_eq!(sut.get(3), Some(&4));
@@ -1242,25 +1242,25 @@ mod tests {
 
         assert_eq!(sut.remove(3), Some(4));
         assert_eq!(sut.len(), 4);
-        assert_eq!(sut.get(0), Some(&0));
+        assert_eq!(sut.first(), Some(&0));
         assert_eq!(sut.get(1), Some(&1));
         assert_eq!(sut.get(2), Some(&3));
         assert_eq!(sut.get(3), Some(&5));
 
         assert_eq!(sut.remove(1), Some(1));
         assert_eq!(sut.len(), 3);
-        assert_eq!(sut.get(0), Some(&0));
+        assert_eq!(sut.first(), Some(&0));
         assert_eq!(sut.get(1), Some(&3));
         assert_eq!(sut.get(2), Some(&5));
 
         assert_eq!(sut.remove(0), Some(0));
         assert_eq!(sut.len(), 2);
-        assert_eq!(sut.get(0), Some(&3));
+        assert_eq!(sut.first(), Some(&3));
         assert_eq!(sut.get(1), Some(&5));
 
         assert_eq!(sut.remove(1), Some(5));
         assert_eq!(sut.len(), 1);
-        assert_eq!(sut.get(0), Some(&3));
+        assert_eq!(sut.first(), Some(&3));
 
         assert_eq!(sut.remove(0), Some(3));
         assert_eq!(sut.len(), 0);
@@ -1313,7 +1313,7 @@ mod tests {
         let sut: CapVec<i64, 6> = CapVec::new();
         assert_eq!(sut.len(), 0);
         assert!(sut.is_empty());
-        assert_eq!(sut.get(0), None);
+        assert_eq!(<[i64]>::get(&sut, 0), None);
     }
 
     #[test]
