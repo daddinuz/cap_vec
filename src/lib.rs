@@ -58,6 +58,7 @@ use core::hash::Hash;
 use core::iter::FusedIterator;
 use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut, Range};
+use core::ptr::NonNull;
 use core::slice::{Iter, IterMut};
 
 /// A heap-allocated vector with compile-time fixed capacity.
@@ -83,7 +84,7 @@ pub struct CapVec<T, const N: usize> {
 
 fn new_uninit_buffer<T, const N: usize>() -> Box<[MaybeUninit<T>; N]> {
     if core::mem::size_of::<[MaybeUninit<T>; N]>() == 0 {
-        return Box::new([const { MaybeUninit::uninit() }; N]);
+        return unsafe { Box::from_raw(NonNull::<[MaybeUninit<T>; N]>::dangling().as_ptr()) };
     }
 
     let layout = Layout::new::<[MaybeUninit<T>; N]>();
@@ -1174,6 +1175,17 @@ mod tests {
         assert!(!sut.is_empty());
         assert_eq!(sut.len(), 4);
         assert_eq!(sut.as_slice(), [(); 4]);
+    }
+
+    #[test]
+    fn test_large_capacity_zst_does_not_need_stack_buffer() {
+        let mut sut = CapVec::<(), { usize::MAX }>::new();
+
+        sut.push(()).unwrap();
+
+        assert_eq!(sut.len(), 1);
+        assert_eq!(sut.capacity(), usize::MAX);
+        assert_eq!(sut.as_slice(), [()]);
     }
 
     #[test]
