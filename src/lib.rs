@@ -1,11 +1,11 @@
 #![no_std]
 
-//! A heap-allocated, fixed-capacity vector for `no_std` environments.
+//! A heap-backed, fixed-capacity vector for `no_std` environments.
 //!
 //! [`CapVec<T, N>`](CapVec) stores up to `N` values of type `T` contiguously in
-//! a heap allocation. Unlike [`alloc::vec::Vec`], its capacity is fixed at
-//! compile time and never grows after construction. Its logical length can still
-//! change dynamically from `0` to `N`.
+//! a backing buffer. Unlike [`alloc::vec::Vec`], its capacity is fixed at compile
+//! time and never grows after construction. Its logical length can still change
+//! dynamically from `0` to `N`.
 //!
 //! This is useful when a fixed upper bound is part of the program design, but a
 //! stack-allocated `[T; N]` would be too large or too inflexible. The crate uses
@@ -15,10 +15,11 @@
 //! # Allocation model
 //!
 //! `CapVec::new` creates an empty vector without allocating. The backing buffer
-//! is allocated on the first successful [`push`](CapVec::push),
-//! [`insert`](CapVec::insert), or when constructing from a full array. The
-//! allocation is for exactly `N` elements and is reused by operations such as
-//! [`clear`](CapVec::clear).
+//! is created on the first successful [`push`](CapVec::push),
+//! [`insert`](CapVec::insert), or when constructing from a full array. For
+//! non-zero-sized buffers this allocates heap storage for exactly `N` elements;
+//! zero-sized buffers use a dangling non-null sentinel. The buffer is reused
+//! by operations such as [`clear`](CapVec::clear).
 //!
 //! # Capacity
 //!
@@ -61,16 +62,16 @@ use core::ops::{Deref, DerefMut, Range};
 use core::ptr::NonNull;
 use core::slice::{Iter, IterMut};
 
-/// A heap-allocated vector with compile-time fixed capacity.
+/// A heap-backed vector with compile-time fixed capacity.
 ///
 /// `CapVec<T, N>` behaves like a small subset of [`alloc::vec::Vec`] with one
 /// important difference: its capacity is the const generic `N`, and it never
 /// reallocates to grow beyond that capacity.
 ///
-/// The backing allocation is lazy for empty vectors created with [`new`](Self::new).
-/// Once allocated, the buffer remains available until the vector is dropped.
+/// The backing buffer is lazy for empty vectors created with [`new`](Self::new).
+/// Once created, the buffer remains available until the vector is dropped.
 /// Calling [`clear`](Self::clear) removes the initialized elements but keeps the
-/// allocation for later reuse.
+/// buffer for later reuse.
 ///
 /// The initialized prefix can be viewed as a slice through [`as_slice`](Self::as_slice),
 /// [`as_mut_slice`](Self::as_mut_slice), or the [`Deref`] implementations. Slice
@@ -157,8 +158,8 @@ where
 impl<T, const N: usize> CapVec<T, N> {
     /// Creates a new, empty `CapVec` with capacity `N`.
     ///
-    /// The internal buffer is not allocated until an element is inserted.
-    /// This makes `new` cheap even when `N` is large.
+    /// The internal buffer is not created until an element is inserted. This
+    /// makes `new` cheap even when `N` is large.
     ///
     /// ```
     /// use cap_vec::CapVec;
@@ -214,7 +215,7 @@ impl<T, const N: usize> CapVec<T, N> {
     /// Returns `Ok(())` when the element was inserted. Returns `Err(element)`
     /// unchanged if the vector is already at capacity.
     ///
-    /// A successful first push allocates the backing buffer when the vector was
+    /// A successful first push creates the backing buffer when the vector was
     /// created with [`new`](Self::new).
     ///
     /// ```
@@ -233,11 +234,9 @@ impl<T, const N: usize> CapVec<T, N> {
         let ptr = self.buf.get_or_insert_with(new_uninit_buffer).as_mut_ptr();
 
         unsafe {
-            // Write the new element at the specified index
             ptr.add(self.len).write(MaybeUninit::new(element));
         }
 
-        // Increment the size of the array
         self.len += 1;
         Ok(())
     }
@@ -264,14 +263,10 @@ impl<T, const N: usize> CapVec<T, N> {
         let ptr = self.buf.get_or_insert_with(new_uninit_buffer).as_mut_ptr();
 
         unsafe {
-            // Shift elements starting from the index to the right
             core::ptr::copy(ptr.add(index), ptr.add(index + 1), self.len - index);
-
-            // Write the new element at the specified index
             ptr.add(index).write(MaybeUninit::new(element));
         }
 
-        // Increment the size of the array
         self.len += 1;
         Ok(())
     }
@@ -279,7 +274,7 @@ impl<T, const N: usize> CapVec<T, N> {
     /// Removes the last element and returns it.
     ///
     /// Returns `None` when the vector is empty. Popping the last element does not
-    /// free the backing allocation.
+    /// release the backing buffer.
     ///
     /// ```
     /// use cap_vec::CapVec;
@@ -297,10 +292,7 @@ impl<T, const N: usize> CapVec<T, N> {
         debug_assert!(self.buf.is_some());
         let buf = unsafe { self.buf.as_mut().unwrap_unchecked() };
 
-        // Decrement the len of the array
         self.len -= 1;
-
-        // Read the element to be removed
         let element = unsafe { buf[self.len].assume_init_read() };
         Some(element)
     }
@@ -308,7 +300,7 @@ impl<T, const N: usize> CapVec<T, N> {
     /// Removes and returns the element at `index`, shifting all following
     /// elements one slot to the left.
     ///
-    /// Returns `None` if `index` is out of bounds. The backing allocation, if
+    /// Returns `None` if `index` is out of bounds. The backing buffer, if
     /// present, is retained for later insertions.
     ///
     /// ```
@@ -328,13 +320,10 @@ impl<T, const N: usize> CapVec<T, N> {
         let buf = unsafe { self.buf.as_mut().unwrap_unchecked() };
         let ptr = buf.as_mut_ptr();
 
-        // Read the element to be removed
         let element = unsafe { buf[index].assume_init_read() };
 
-        // Decrement the len of the array
         self.len -= 1;
 
-        // Shift elements to fill the gap
         unsafe {
             core::ptr::copy(ptr.add(index + 1), ptr.add(index), self.len - index);
         }
@@ -414,14 +403,13 @@ impl<T, const N: usize> CapVec<T, N> {
 
         // Memory safety
         //
-        // When the Drain created, it shortens the length of the source vector
-        // to make sure no uninitialized or moved-from elements are accessible
-        // at all if the Drain's destructor never gets to run.
+        // Creating Drain shortens the source vector so uninitialized or moved-
+        // from elements are not accessible if the Drain is leaked.
         //
-        // Drain will ptr::read out the values to remove.
+        // Drain reads removed values by pointer.
         //
-        // When finished, remaining tail of the vec is copied back to cover
-        // the hole, and the vector length is restored to the new length.
+        // When Drain is dropped, the remaining tail is copied back to cover the
+        // hole, and the vector length is restored to the new length.
         let original_len = self.len();
         self.len = range.start;
 
@@ -445,7 +433,7 @@ impl<T, const N: usize> CapVec<T, N> {
 
     /// Drops all elements and resets the vector to an empty state.
     ///
-    /// The backing allocation remains available for later reuse. If an element's
+    /// The backing buffer remains available for later reuse. If an element's
     /// destructor panics and the panic is caught, the vector is still left empty.
     ///
     /// ```
@@ -738,7 +726,7 @@ impl<T, const N: usize> Drop for Drain<'_, T, N> {
 
 /// A consuming iterator over a [`CapVec`].
 ///
-/// This iterator owns the vector's backing allocation and yields initialized
+/// This iterator owns the vector's backing buffer and yields initialized
 /// elements by value. Elements can be consumed from the front with
 /// [`Iterator::next`] or from the back with [`DoubleEndedIterator::next_back`].
 /// Any elements left in the iterator are dropped when the iterator is dropped.
@@ -837,7 +825,10 @@ mod tests {
     use alloc::rc::Rc;
     use alloc::vec::Vec;
     use core::cell::Cell;
+    use core::hash::{Hash, Hasher};
     use core::panic::AssertUnwindSafe;
+    use std::collections::hash_map::DefaultHasher;
+    use std::format;
     use std::panic::catch_unwind;
 
     use super::CapVec;
@@ -845,14 +836,10 @@ mod tests {
     #[test]
     fn test_default() {
         let sut = CapVec::<i32, 8>::default();
-        assert_eq!(sut.len(), 0, "CapVec should start empty");
-        assert_eq!(
-            sut.capacity(),
-            8,
-            "Capacity must match compile-time constant"
-        );
-        assert!(sut.is_empty(), "CapVec should be empty by default");
-        assert!(sut.as_slice().is_empty(), "Slice view should also be empty");
+        assert_eq!(sut.len(), 0);
+        assert_eq!(sut.capacity(), 8);
+        assert!(sut.is_empty());
+        assert!(sut.as_slice().is_empty());
     }
 
     #[test]
@@ -860,10 +847,10 @@ mod tests {
         const SEED: [i32; 4] = [1, 2, 3, 4];
 
         let sut = CapVec::<i32, 4>::from(SEED);
-        assert_eq!(sut.len(), 4, "Length should equal array length");
-        assert_eq!(sut.capacity(), 4, "Capacity should equal compile-time N");
-        assert!(!sut.is_empty(), "CapVec from array should not be empty");
-        assert_eq!(sut.as_slice(), &SEED, "Contents must match source array");
+        assert_eq!(sut.len(), 4);
+        assert_eq!(sut.capacity(), 4);
+        assert!(!sut.is_empty());
+        assert_eq!(sut.as_slice(), &SEED);
     }
 
     #[test]
@@ -872,46 +859,26 @@ mod tests {
         base.extend([1, 2, 3]);
 
         let sut = base.clone();
-        assert_eq!(sut.len(), base.len(), "Clone should preserve length");
-        assert_eq!(
-            sut.capacity(),
-            base.capacity(),
-            "Clone should preserve capacity"
-        );
-        assert_eq!(sut.as_slice(), base.as_slice(), "Clone contents must match");
+        assert_eq!(sut.len(), base.len());
+        assert_eq!(sut.capacity(), base.capacity());
+        assert_eq!(sut.as_slice(), base.as_slice());
 
         base.push(4).unwrap();
-        assert_ne!(
-            sut.len(),
-            base.len(),
-            "Clone must not reflect later mutations"
-        );
-        assert_eq!(
-            sut.as_slice(),
-            &[1, 2, 3],
-            "Clone contents must remain unaffected after modifying original"
-        );
+        assert_ne!(sut.len(), base.len());
+        assert_eq!(sut.as_slice(), &[1, 2, 3]);
     }
 
     #[test]
     fn test_clone_empty_vec() {
         let mut base = CapVec::<i32, 5>::new();
         let sut = base.clone();
-        assert!(sut.is_empty(), "Clone of empty CapVec should be empty");
+        assert!(sut.is_empty());
         assert_eq!(sut.capacity(), 5);
         assert!(sut.as_slice().is_empty());
 
         base.push(0).unwrap();
-        assert_ne!(
-            sut.len(),
-            base.len(),
-            "Clone must not reflect later mutations"
-        );
-        assert_eq!(
-            sut.as_slice(),
-            &[],
-            "Clone contents must remain unaffected after modifying original"
-        );
+        assert_ne!(sut.len(), base.len());
+        assert_eq!(sut.as_slice(), &[]);
     }
 
     #[test]
@@ -969,78 +936,54 @@ mod tests {
     #[test]
     fn test_new() {
         let sut = CapVec::<i32, 8>::new();
-        assert_eq!(sut.len(), 0, "CapVec should start empty");
-        assert_eq!(
-            sut.capacity(),
-            8,
-            "Capacity must match compile-time constant"
-        );
-        assert!(sut.is_empty(), "CapVec should be empty by default");
-        assert!(sut.as_slice().is_empty(), "Slice view should also be empty");
+        assert_eq!(sut.len(), 0);
+        assert_eq!(sut.capacity(), 8);
+        assert!(sut.is_empty());
+        assert!(sut.as_slice().is_empty());
     }
 
     #[test]
     fn test_len() {
         let mut sut = CapVec::<i32, 3>::new();
-        assert_eq!(sut.len(), 0, "CapVec should start empty");
-        assert_eq!(
-            sut.capacity(),
-            3,
-            "Capacity must match compile-time constant"
-        );
-        assert!(sut.is_empty(), "CapVec should be empty by default");
+        assert_eq!(sut.len(), 0);
+        assert_eq!(sut.capacity(), 3);
+        assert!(sut.is_empty());
 
         sut.push(10).unwrap();
-        assert_eq!(sut.len(), 1, "Length should increase after one push");
+        assert_eq!(sut.len(), 1);
 
         sut.push(20).unwrap();
-        assert_eq!(
-            sut.len(),
-            2,
-            "Length should update correctly after two pushes"
-        );
+        assert_eq!(sut.len(), 2);
 
         sut.pop();
-        assert_eq!(sut.len(), 1, "Length should decrease after a pop");
+        assert_eq!(sut.len(), 1);
 
         sut.pop();
-        assert_eq!(sut.len(), 0, "Length should be zero after the last pop");
+        assert_eq!(sut.len(), 0);
     }
 
     #[test]
     fn test_capacity() {
         let sut = CapVec::<(), 4>::new();
-        assert_eq!(
-            sut.capacity(),
-            4,
-            "Capacity must match compile-time constant"
-        );
+        assert_eq!(sut.capacity(), 4);
 
         let sut = CapVec::<char, 16>::new();
-        assert_eq!(
-            sut.capacity(),
-            16,
-            "Capacity must match compile-time constant"
-        );
+        assert_eq!(sut.capacity(), 16);
 
         let sut = CapVec::<i64, 1>::new();
-        assert_eq!(
-            sut.capacity(),
-            1,
-            "Capacity must match compile-time constant"
-        );
+        assert_eq!(sut.capacity(), 1);
     }
 
     #[test]
     fn test_is_empty() {
         let mut sut = CapVec::<i32, 2>::new();
-        assert!(sut.is_empty(), "CapVec should be empty by default");
+        assert!(sut.is_empty());
 
         sut.push(1).unwrap();
-        assert!(!sut.is_empty(), "CapVec should not be empty after push");
+        assert!(!sut.is_empty());
 
         sut.clear();
-        assert!(sut.is_empty(), "CapVec should be empty again after clear()");
+        assert!(sut.is_empty());
     }
 
     #[test]
@@ -1048,19 +991,14 @@ mod tests {
         let mut sut = CapVec::<Box<str>, 3>::new();
         sut.push("a".into()).unwrap();
         sut.push("b".into()).unwrap();
-        assert_eq!(sut.len(), 2, "Should have two elements before clear");
+        assert_eq!(sut.len(), 2);
 
         sut.clear();
-        assert_eq!(sut.len(), 0, "Clear should reset length to zero");
-        assert!(sut.is_empty(), "CapVec should be empty after clear");
+        assert_eq!(sut.len(), 0);
+        assert!(sut.is_empty());
 
-        // Ensure subsequent reuse works fine
         sut.push("c".into()).unwrap();
-        assert_eq!(
-            sut.as_slice(),
-            &["c".into()],
-            "CapVec should accept new elements after clear()"
-        );
+        assert_eq!(sut.as_slice(), &["c".into()]);
     }
 
     #[test]
@@ -1105,6 +1043,17 @@ mod tests {
         assert!(result.is_err());
         assert!(sut.is_empty());
         assert_eq!(alive.get(), 0);
+
+        assert!(
+            sut.push(PanicOnDrop::new(
+                Rc::clone(&alive),
+                Rc::clone(&has_panicked),
+            ))
+            .is_ok()
+        );
+
+        assert_eq!(sut.len(), 1);
+        assert_eq!(alive.get(), 1);
     }
 
     #[test]
@@ -1115,7 +1064,7 @@ mod tests {
         sut.push(30).unwrap();
 
         let slice = sut.as_slice();
-        assert_eq!(slice, &[10, 20, 30], "Slice should match inserted elements");
+        assert_eq!(slice, &[10, 20, 30]);
     }
 
     #[test]
@@ -1130,22 +1079,11 @@ mod tests {
             slice[2] = 30;
         }
 
-        assert_eq!(
-            sut.as_slice(),
-            &[10, 20, 30],
-            "Mutable slice should allow modifying elements"
-        );
+        assert_eq!(sut.as_slice(), &[10, 20, 30]);
 
-        // Mutate using standard slice APIs
         sut.as_mut_slice().reverse();
-        assert_eq!(
-            sut.as_slice(),
-            &[30, 20, 10],
-            "Reversal via as_mut_slice() should apply"
-        );
+        assert_eq!(sut.as_slice(), &[30, 20, 10]);
     }
-
-    // ------------------------------------------------------------------------
 
     #[test]
     fn test_partially_fill_empty_vec_zst() {
@@ -1231,7 +1169,16 @@ mod tests {
         assert_eq!(sut.as_slice(), []);
     }
 
-    // ------------------------------------------------------------------------
+    #[test]
+    fn test_push_and_insert_zero_capacity_vec() {
+        let mut sut = CapVec::<i32, 0>::new();
+
+        assert_eq!(sut.push(1), Err(1));
+        assert_eq!(sut.insert(0, 2), Err(2));
+        assert_eq!(sut.insert(usize::MAX, 3), Err(3));
+        assert!(sut.is_empty());
+        assert_eq!(sut.as_slice(), []);
+    }
 
     #[test]
     fn test_insert() {
@@ -1239,29 +1186,29 @@ mod tests {
         assert_eq!(sut.len(), 0);
         assert!(sut.is_empty());
 
-        assert_eq!(Ok(()), sut.insert(0, 10));
+        assert_eq!(sut.insert(0, 10), Ok(()));
         assert_eq!(sut.first(), Some(&10));
         assert_eq!(sut.len(), 1);
 
-        assert_eq!(Ok(()), sut.insert(1, 15));
+        assert_eq!(sut.insert(1, 15), Ok(()));
         assert_eq!(sut.first(), Some(&10));
         assert_eq!(sut.get(1), Some(&15));
         assert_eq!(sut.len(), 2);
 
-        assert_eq!(Ok(()), sut.insert(0, 5));
+        assert_eq!(sut.insert(0, 5), Ok(()));
         assert_eq!(sut.first(), Some(&5));
         assert_eq!(sut.get(1), Some(&10));
         assert_eq!(sut.get(2), Some(&15));
         assert_eq!(sut.len(), 3);
 
-        assert_eq!(Ok(()), sut.insert(3, 20));
+        assert_eq!(sut.insert(3, 20), Ok(()));
         assert_eq!(sut.first(), Some(&5));
         assert_eq!(sut.get(1), Some(&10));
         assert_eq!(sut.get(2), Some(&15));
         assert_eq!(sut.get(3), Some(&20));
         assert_eq!(sut.len(), 4);
 
-        assert_eq!(Ok(()), sut.insert(2, 13));
+        assert_eq!(sut.insert(2, 13), Ok(()));
         assert_eq!(sut.first(), Some(&5));
         assert_eq!(sut.get(1), Some(&10));
         assert_eq!(sut.get(2), Some(&13));
@@ -1269,7 +1216,7 @@ mod tests {
         assert_eq!(sut.get(4), Some(&20));
         assert_eq!(sut.len(), 5);
 
-        assert_eq!(Ok(()), sut.insert(4, 17));
+        assert_eq!(sut.insert(4, 17), Ok(()));
         assert_eq!(sut.first(), Some(&5));
         assert_eq!(sut.get(1), Some(&10));
         assert_eq!(sut.get(2), Some(&13));
@@ -1278,8 +1225,8 @@ mod tests {
         assert_eq!(sut.get(5), Some(&20));
         assert_eq!(sut.len(), 6);
 
-        assert_eq!(Err(100), sut.insert(6, 100));
-        assert_eq!(Err(100), sut.insert(usize::MAX, 100));
+        assert_eq!(sut.insert(6, 100), Err(100));
+        assert_eq!(sut.insert(usize::MAX, 100), Err(100));
     }
 
     #[test]
@@ -1453,6 +1400,30 @@ mod tests {
     }
 
     #[test]
+    fn test_debug_ordering_and_hash_match_slice_behavior() {
+        let sut = CapVec::from([1, 2, 3]);
+        let lesser = CapVec::from([1, 2, 2]);
+        let greater = CapVec::from([1, 2, 4]);
+
+        assert_eq!(format!("{sut:?}"), "[1, 2, 3]");
+        assert!(lesser < sut);
+        assert!(greater > sut);
+        assert_eq!(
+            sut.partial_cmp(&[1, 2, 3]),
+            Some(core::cmp::Ordering::Equal)
+        );
+        assert_eq!(sut.partial_cmp(&[1, 2, 4]), Some(core::cmp::Ordering::Less));
+
+        let mut cap_vec_hasher = DefaultHasher::new();
+        sut.hash(&mut cap_vec_hasher);
+
+        let mut slice_hasher = DefaultHasher::new();
+        [1, 2, 3].as_slice().hash(&mut slice_hasher);
+
+        assert_eq!(cap_vec_hasher.finish(), slice_hasher.finish());
+    }
+
+    #[test]
     fn test_drain_partially() {
         let mut sut = CapVec::<_, 8>::new();
         let mut leftover = sut.extend((0..8).map(Box::new));
@@ -1488,6 +1459,44 @@ mod tests {
         assert_eq!(iter.next(), Some(Box::new(2)));
 
         assert_eq!(iter.len(), 2);
+    }
+
+    #[test]
+    fn test_drain_empty_range() {
+        let mut sut = CapVec::from([1, 2, 3, 4]);
+
+        let drained = sut.drain(2..2).collect::<Vec<_>>();
+
+        assert_eq!(drained, []);
+        assert_eq!(sut.as_slice(), &[1, 2, 3, 4]);
+        assert_eq!(sut.len(), 4);
+    }
+
+    #[test]
+    fn test_drain_range_at_end() {
+        let mut sut = CapVec::from([1, 2, 3, 4]);
+
+        let drained = sut.drain(2..4).collect::<Vec<_>>();
+
+        assert_eq!(drained, [3, 4]);
+        assert_eq!(sut.as_slice(), &[1, 2]);
+        assert_eq!(sut.len(), 2);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_drain_panics_when_range_start_is_after_end() {
+        let mut sut = CapVec::from([1, 2, 3, 4]);
+        let start = sut.len() - 1;
+        let end = start - 1;
+        sut.drain(start..end);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_drain_panics_when_range_end_exceeds_len() {
+        let mut sut = CapVec::from([1, 2, 3, 4]);
+        sut.drain(0..5);
     }
 
     #[test]
@@ -1602,17 +1611,9 @@ mod tests {
     fn test_iter_empty() {
         let base = CapVec::<i32, 4>::new();
         let mut sut = base.iter();
-        assert_eq!(sut.len(), 0, "Iterator over empty CapVec should have len 0");
-        assert_eq!(
-            sut.next(),
-            None,
-            "Iterator over empty CapVec should return None"
-        );
-        assert_eq!(
-            sut.clone().count(),
-            0,
-            "Cloned iterator should also be empty"
-        );
+        assert_eq!(sut.len(), 0);
+        assert_eq!(sut.next(), None);
+        assert_eq!(sut.clone().count(), 0);
     }
 
     #[test]
@@ -1646,16 +1647,9 @@ mod tests {
     fn test_iter_collect() {
         let base = CapVec::<u8, 4>::from([5, 6, 7, 8]);
         let collected: Vec<_> = base.iter().copied().collect();
-        assert_eq!(
-            collected,
-            [5, 6, 7, 8],
-            "Iter should produce same items as Vec"
-        );
+        assert_eq!(collected, [5, 6, 7, 8]);
 
-        assert!(
-            base.iter().eq([5, 6, 7, 8].iter()),
-            "CapVec::iter must produce same sequence as Vec::iter"
-        );
+        assert!(base.iter().eq([5, 6, 7, 8].iter()));
     }
 
     #[test]
@@ -1678,16 +1672,8 @@ mod tests {
         for _ in 0..3 {
             sut.next();
         }
-        assert_eq!(
-            sut.next(),
-            None,
-            "Iterator should yield None after exhaustion"
-        );
-        assert_eq!(
-            sut.next(),
-            None,
-            "Iterator should stay fused (repeated None)"
-        );
+        assert_eq!(sut.next(), None);
+        assert_eq!(sut.next(), None);
     }
 
     #[test]
@@ -1709,17 +1695,9 @@ mod tests {
     fn test_iter_mut_empty() {
         let mut base = CapVec::<i32, 4>::new();
         let mut sut = base.iter_mut();
-        assert_eq!(sut.len(), 0, "Iterator over empty CapVec should have len 0");
-        assert_eq!(
-            sut.next(),
-            None,
-            "Iterator over empty CapVec should yield None"
-        );
-        assert_eq!(
-            sut.next_back(),
-            None,
-            "Double-ended iterator should yield None on empty CapVec"
-        );
+        assert_eq!(sut.len(), 0);
+        assert_eq!(sut.next(), None);
+        assert_eq!(sut.next_back(), None);
     }
 
     #[test]
@@ -1730,11 +1708,7 @@ mod tests {
         for x in base.iter_mut() {
             *x *= 10;
         }
-        assert_eq!(
-            base.as_slice(),
-            &[10, 20, 30],
-            "Mutable iterator should allow modifying items in order"
-        );
+        assert_eq!(base.as_slice(), &[10, 20, 30]);
     }
 
     #[test]
@@ -1757,11 +1731,7 @@ mod tests {
         for x in base.iter_mut().rev() {
             *x *= 10;
         }
-        assert_eq!(
-            base.as_slice(),
-            &[10, 20, 30],
-            "Mutable iterator should allow modifying items in order"
-        );
+        assert_eq!(base.as_slice(), &[10, 20, 30]);
     }
 
     #[test]
@@ -1777,11 +1747,7 @@ mod tests {
             *back *= 3;
         }
 
-        assert_eq!(
-            base.as_slice(),
-            &[2, 2, 3, 12],
-            "Mutations through iter_mut should persist"
-        );
+        assert_eq!(base.as_slice(), &[2, 2, 3, 12]);
     }
 
     #[test]
@@ -1794,11 +1760,7 @@ mod tests {
             *w += 1;
         }
 
-        assert_eq!(
-            base.as_slice(),
-            v.as_slice(),
-            "CapVec::iter_mut should behave like Vec::iter_mut"
-        );
+        assert_eq!(base.as_slice(), v.as_slice());
     }
 
     #[test]
@@ -1825,17 +1787,8 @@ mod tests {
             sut.next();
         }
 
-        assert_eq!(
-            sut.next(),
-            None,
-            "Iterator should yield None after exhaustion"
-        );
-
-        assert_eq!(
-            sut.next(),
-            None,
-            "Iterator should stay fused (repeated None)"
-        );
+        assert_eq!(sut.next(), None);
+        assert_eq!(sut.next(), None);
     }
 
     #[test]
@@ -1843,17 +1796,9 @@ mod tests {
         let base = CapVec::<i32, 4>::new();
         let mut sut = base.into_iter();
 
-        assert_eq!(sut.len(), 0, "Iterator from empty CapVec should have len 0");
-        assert_eq!(
-            sut.next(),
-            None,
-            "Iterator from empty CapVec should yield None"
-        );
-        assert_eq!(
-            sut.next_back(),
-            None,
-            "Double-ended iterator should yield None on empty CapVec"
-        );
+        assert_eq!(sut.len(), 0);
+        assert_eq!(sut.next(), None);
+        assert_eq!(sut.next_back(), None);
     }
 
     #[test]
@@ -1882,14 +1827,23 @@ mod tests {
     }
 
     #[test]
+    fn test_into_iter_next_back_on_partially_filled_vec() {
+        let mut base = CapVec::<i32, 5>::new();
+        base.extend([1, 2, 3]);
+
+        let mut sut = base.into_iter();
+        assert_eq!(sut.len(), 3);
+        assert_eq!(sut.next_back(), Some(3));
+        assert_eq!(sut.next_back(), Some(2));
+        assert_eq!(sut.next_back(), Some(1));
+        assert_eq!(sut.next_back(), None);
+    }
+
+    #[test]
     fn test_into_iter_collect() {
         let base = CapVec::<u8, 4>::from([5, 6, 7, 8]);
         let collected: Vec<_> = base.into_iter().collect();
-        assert_eq!(
-            collected,
-            [5, 6, 7, 8],
-            "into_iter() should produce same items as Vec"
-        );
+        assert_eq!(collected, [5, 6, 7, 8]);
     }
 
     #[test]
@@ -1897,11 +1851,7 @@ mod tests {
         let base = CapVec::<i32, 4>::from([1, 2, 3, 4]);
         let v = [1, 2, 3, 4].to_vec();
 
-        assert_eq!(
-            base.into_iter().collect::<Vec<_>>(),
-            v,
-            "CapVec::into_iter() should yield identical results to Vec::into_iter()"
-        );
+        assert_eq!(base.into_iter().collect::<Vec<_>>(), v);
     }
 
     #[test]
@@ -1928,17 +1878,8 @@ mod tests {
             sut.next();
         }
 
-        assert_eq!(
-            sut.next(),
-            None,
-            "Iterator should yield None after exhaustion"
-        );
-
-        assert_eq!(
-            sut.next(),
-            None,
-            "Iterator should remain fused (repeated None)"
-        );
+        assert_eq!(sut.next(), None);
+        assert_eq!(sut.next(), None);
     }
 
     #[test]
@@ -1968,7 +1909,6 @@ mod tests {
         assert_eq!(sut.next().as_deref(), Some("a"));
         assert_eq!(sut.next_back().as_deref(), Some("d"));
 
-        // ensure memory gets release correctly
         core::mem::drop(sut);
     }
 

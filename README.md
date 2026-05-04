@@ -4,12 +4,12 @@
 [![Docs.rs](https://img.shields.io/docsrs/cap_vec)](https://docs.rs/cap_vec)
 [![License](https://img.shields.io/crates/l/cap_vec.svg)](https://github.com/daddinuz/cap_vec/blob/main/LICENSE)
 
-A heap-allocated, fixed-capacity vector for `no_std` environments.
+A heap-backed, fixed-capacity vector for `no_std` environments.
 
-`CapVec<T, N>` stores up to `N` values of type `T` contiguously in a heap
-allocation. Unlike `Vec<T>`, its capacity is fixed at compile time and never
-grows after construction. Its logical length can still change dynamically from
-`0` to `N`.
+`CapVec<T, N>` stores up to `N` values of type `T` contiguously in its backing
+buffer. Non-zero-sized buffers use heap storage. Unlike `Vec<T>`, its capacity
+is fixed at compile time and never grows after construction. Its logical length
+can still change dynamically from `0` to `N`.
 
 This is useful when a fixed upper bound is part of the program design, but a
 stack-allocated `[T; N]` would be too large or too inflexible.
@@ -17,9 +17,11 @@ stack-allocated `[T; N]` would be too large or too inflexible.
 ## Features
 
 - Fixed capacity encoded in the const generic parameter `N`.
-- Heap-backed storage, avoiding large stack arrays for large capacities.
+- Heap-backed storage for non-zero-sized buffers, avoiding large stack arrays
+  for large capacities.
 - `#![no_std]` compatible on targets that provide `alloc`.
-- Lazy allocation for `CapVec::new`; the buffer is allocated on first insertion.
+- Lazy buffer creation for `CapVec::new`; non-zero-sized buffers allocate on
+  first insertion.
 - No reallocations or growth after the fixed backing buffer exists.
 - Common vector operations: `push`, `pop`, `insert`, `remove`, `clear`,
   `extend`, and `drain`.
@@ -29,11 +31,13 @@ stack-allocated `[T; N]` would be too large or too inflexible.
 ## Allocation Model
 
 `CapVec::new` creates an empty vector without allocating. The backing buffer is
-allocated on the first successful `push` or `insert`, or when constructing from
-a full array with `CapVec::from([..])`.
+created on the first successful `push` or `insert`, or when constructing from a
+full array with `CapVec::from([..])`.
 
-The allocation is for exactly `N` elements. Operations such as `clear` remove
-the initialized elements but keep the allocation available for later reuse.
+For non-zero-sized buffers, the allocation is for exactly `N` elements.
+Zero-sized buffers use a dangling non-null sentinel and do not allocate heap
+storage. Operations such as `clear` remove the initialized elements but keep the
+buffer available for later reuse.
 
 `CapVec<T, 0>` is valid and can never hold an element.
 
@@ -95,11 +99,11 @@ cap_vec = "0.2"
 ## Safety and Verification
 
 This crate uses a small amount of unsafe code to manage partially initialized
-heap storage.
+backing storage.
 
 The test suite covers regular operations, zero-sized types, zero capacity,
 iterator behavior, and panic-safety paths for clone, clear, drain, and consuming
-iteration. The repository is checked with:
+iteration. Useful verification commands are:
 
 ```bash
 cargo test
