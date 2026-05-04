@@ -1,11 +1,11 @@
 #![no_std]
 
-//! A heap-backed, fixed-capacity vector for `no_std` environments.
+//! A heap-backed vector with fixed maximum capacity for `no_std` environments.
 //!
 //! [`CapVec<T, N>`](CapVec) stores up to `N` values of type `T` contiguously in
-//! a backing buffer. Unlike [`alloc::vec::Vec`], its capacity is fixed at compile
-//! time and never grows after construction. Its logical length can still change
-//! dynamically from `0` to `N`.
+//! a backing buffer. Unlike [`alloc::vec::Vec`], its maximum capacity is fixed
+//! at compile time and never grows after construction. Its logical length can
+//! still change dynamically from `0` to `N`.
 //!
 //! This is useful when a fixed upper bound is part of the program design, but a
 //! stack-allocated `[T; N]` would be too large or too inflexible. The crate uses
@@ -19,13 +19,20 @@
 //! [`insert`](CapVec::insert), or when constructing from a full array. For
 //! non-zero-sized buffers this allocates heap storage for exactly `N` elements;
 //! zero-sized buffers use a dangling non-null sentinel. The buffer is reused
-//! by operations such as [`clear`](CapVec::clear).
+//! by operations such as [`clear`](CapVec::clear). Use
+//! [`shrink_to_fit`](CapVec::shrink_to_fit) on an empty vector to drop the
+//! backing buffer.
 //!
 //! # Capacity
 //!
-//! Capacity is encoded in the const generic parameter `N`. Operations that would
-//! exceed the capacity return the provided element instead of reallocating.
-//! `CapVec<T, 0>` is valid and can never hold an element.
+//! Maximum capacity is encoded in the const generic parameter `N`. The
+//! [`capacity`](CapVec::capacity) method returns the currently-created backing
+//! buffer size: `0` before the buffer is created, otherwise `N`. Use
+//! [`max_capacity`](CapVec::max_capacity) to get the fixed upper bound and
+//! [`spare_capacity`](CapVec::spare_capacity) to get the remaining room before
+//! the vector is full. Operations that would exceed the maximum capacity return
+//! the provided element instead of reallocating. `CapVec<T, 0>` is valid and can
+//! never hold an element.
 //!
 //! ```rust
 //! use cap_vec::CapVec;
@@ -62,16 +69,17 @@ use core::ops::{Deref, DerefMut, Range};
 use core::ptr::NonNull;
 use core::slice::{Iter, IterMut};
 
-/// A heap-backed vector with compile-time fixed capacity.
+/// A heap-backed vector with compile-time fixed maximum capacity.
 ///
 /// `CapVec<T, N>` behaves like a small subset of [`alloc::vec::Vec`] with one
-/// important difference: its capacity is the const generic `N`, and it never
-/// reallocates to grow beyond that capacity.
+/// important difference: its maximum capacity is the const generic `N`, and it
+/// never reallocates to grow beyond that bound.
 ///
 /// The backing buffer is lazy for empty vectors created with [`new`](Self::new).
 /// Once created, the buffer remains available until the vector is dropped.
 /// Calling [`clear`](Self::clear) removes the initialized elements but keeps the
-/// buffer for later reuse.
+/// buffer for later reuse. Calling [`shrink_to_fit`](Self::shrink_to_fit) on an
+/// empty vector drops the buffer.
 ///
 /// The initialized prefix can be viewed as a slice through [`as_slice`](Self::as_slice),
 /// [`as_mut_slice`](Self::as_mut_slice), or the [`Deref`] implementations. Slice
@@ -156,7 +164,7 @@ where
 }
 
 impl<T, const N: usize> CapVec<T, N> {
-    /// Creates a new, empty `CapVec` with capacity `N`.
+    /// Creates a new, empty `CapVec` with maximum capacity `N`.
     ///
     /// The internal buffer is not created until an element is inserted. This
     /// makes `new` cheap even when `N` is large.
@@ -165,7 +173,8 @@ impl<T, const N: usize> CapVec<T, N> {
     /// use cap_vec::CapVec;
     ///
     /// let mut v = CapVec::<i32, 8>::new();
-    /// assert_eq!(v.capacity(), 8);
+    /// assert_eq!(v.capacity(), 0);
+    /// assert_eq!(v.max_capacity(), 8);
     /// assert_eq!(v.len(), 0);
     /// assert!(v.is_empty());
     /// ```
@@ -177,13 +186,13 @@ impl<T, const N: usize> CapVec<T, N> {
     /// or the iterator is exhausted.
     ///
     /// The returned iterator is the same iterator after the consumed prefix has
-    /// been removed. If the vector reaches capacity before the source iterator is
+    /// been removed. If the vector becomes full before the source iterator is
     /// exhausted, the next call to `next` on the returned iterator yields the
     /// first uninserted element.
     ///
     /// This is an inherent method, not an implementation of [`Extend`], because
     /// it reports the unconsumed tail instead of silently discarding or panicking
-    /// when capacity is reached.
+    /// when the vector is full.
     ///
     /// ```
     /// use cap_vec::CapVec;
@@ -213,7 +222,7 @@ impl<T, const N: usize> CapVec<T, N> {
     /// Appends an element to the end of the vector.
     ///
     /// Returns `Ok(())` when the element was inserted. Returns `Err(element)`
-    /// unchanged if the vector is already at capacity.
+    /// unchanged if the vector is already full.
     ///
     /// A successful first push creates the backing buffer when the vector was
     /// created with [`new`](Self::new).
@@ -341,16 +350,35 @@ impl<T, const N: usize> CapVec<T, N> {
     /// Returns a mutable slice of all initialized elements.
     ///
     /// Mutating the returned slice can change element values and order, but it
-    /// cannot change the vector length or capacity.
+    /// cannot change the vector length, current capacity, or maximum capacity.
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         self.deref_mut()
     }
 
-    /// Returns the fixed capacity `N`.
+    /// Returns the currently-created backing buffer capacity.
+    ///
+    /// This follows [`alloc::vec::Vec`] semantics: a newly-created empty vector
+    /// has capacity `0`, while a vector with a backing buffer has capacity `N`.
+    /// Calling [`shrink_to_fit`](Self::shrink_to_fit) on an empty vector drops
+    /// the backing buffer and returns this value to `0`.
+    pub fn capacity(&self) -> usize {
+        if self.buf.is_some() { N } else { 0 }
+    }
+
+    /// Returns the fixed maximum capacity `N`.
     ///
     /// This value is known at compile time and never changes.
-    pub const fn capacity(&self) -> usize {
+    pub const fn max_capacity(&self) -> usize {
         N
+    }
+
+    /// Returns how many more elements can be inserted before the vector is full.
+    ///
+    /// This is equivalent to `capacity() - len()`: it returns `0` before the
+    /// backing buffer is created and then tracks the unused slots in the fixed
+    /// buffer.
+    pub fn spare_capacity(&self) -> usize {
+        self.capacity() - self.len
     }
 
     /// Returns the number of initialized elements currently in the vector.
@@ -455,6 +483,31 @@ impl<T, const N: usize> CapVec<T, N> {
                     len,
                 ));
             }
+        }
+    }
+
+    /// Drops the backing buffer when the vector is empty.
+    ///
+    /// This method releases the lazily-created backing buffer when
+    /// [`len`](Self::len) is zero, making [`capacity`](Self::capacity) return
+    /// `0`. It never changes [`max_capacity`](Self::max_capacity), and non-empty
+    /// vectors are left unchanged.
+    ///
+    /// ```
+    /// use cap_vec::CapVec;
+    ///
+    /// let mut v = CapVec::<i32, 4>::new();
+    /// v.extend([1, 2, 3]);
+    /// v.clear();
+    /// v.shrink_to_fit();
+    ///
+    /// assert_eq!(v.capacity(), 0);
+    /// assert_eq!(v.max_capacity(), 4);
+    /// assert!(v.is_empty());
+    /// ```
+    pub fn shrink_to_fit(&mut self) {
+        if self.is_empty() {
+            self.buf = None;
         }
     }
 }
@@ -834,33 +887,39 @@ mod tests {
     use super::CapVec;
 
     #[test]
-    fn test_default() {
+    fn test_default_creates_empty_vector() {
         let sut = CapVec::<i32, 8>::default();
         assert_eq!(sut.len(), 0);
-        assert_eq!(sut.capacity(), 8);
+        assert_eq!(sut.capacity(), 0);
+        assert_eq!(sut.max_capacity(), 8);
+        assert_eq!(sut.spare_capacity(), 0);
         assert!(sut.is_empty());
         assert!(sut.as_slice().is_empty());
     }
 
     #[test]
-    fn test_from_array() {
+    fn test_from_array_creates_full_vector() {
         const SEED: [i32; 4] = [1, 2, 3, 4];
 
         let sut = CapVec::<i32, 4>::from(SEED);
         assert_eq!(sut.len(), 4);
         assert_eq!(sut.capacity(), 4);
+        assert_eq!(sut.max_capacity(), 4);
+        assert_eq!(sut.spare_capacity(), 0);
         assert!(!sut.is_empty());
         assert_eq!(sut.as_slice(), &SEED);
     }
 
     #[test]
-    fn test_clone_non_empty_vec() {
+    fn test_clone_preserves_non_empty_vector() {
         let mut base = CapVec::<i32, 4>::new();
         base.extend([1, 2, 3]);
 
         let sut = base.clone();
         assert_eq!(sut.len(), base.len());
         assert_eq!(sut.capacity(), base.capacity());
+        assert_eq!(sut.max_capacity(), base.max_capacity());
+        assert_eq!(sut.spare_capacity(), base.spare_capacity());
         assert_eq!(sut.as_slice(), base.as_slice());
 
         base.push(4).unwrap();
@@ -869,11 +928,13 @@ mod tests {
     }
 
     #[test]
-    fn test_clone_empty_vec() {
+    fn test_clone_preserves_empty_vector() {
         let mut base = CapVec::<i32, 5>::new();
         let sut = base.clone();
         assert!(sut.is_empty());
-        assert_eq!(sut.capacity(), 5);
+        assert_eq!(sut.capacity(), 0);
+        assert_eq!(sut.max_capacity(), 5);
+        assert_eq!(sut.spare_capacity(), 0);
         assert!(sut.as_slice().is_empty());
 
         base.push(0).unwrap();
@@ -934,48 +995,95 @@ mod tests {
     }
 
     #[test]
-    fn test_new() {
+    fn test_new_creates_empty_vector() {
         let sut = CapVec::<i32, 8>::new();
         assert_eq!(sut.len(), 0);
-        assert_eq!(sut.capacity(), 8);
+        assert_eq!(sut.capacity(), 0);
+        assert_eq!(sut.max_capacity(), 8);
+        assert_eq!(sut.spare_capacity(), 0);
         assert!(sut.is_empty());
         assert!(sut.as_slice().is_empty());
     }
 
     #[test]
-    fn test_len() {
+    fn test_len_tracks_initialized_elements() {
         let mut sut = CapVec::<i32, 3>::new();
         assert_eq!(sut.len(), 0);
-        assert_eq!(sut.capacity(), 3);
+        assert_eq!(sut.capacity(), 0);
+        assert_eq!(sut.max_capacity(), 3);
+        assert_eq!(sut.spare_capacity(), 0);
         assert!(sut.is_empty());
 
         sut.push(10).unwrap();
         assert_eq!(sut.len(), 1);
+        assert_eq!(sut.capacity(), 3);
+        assert_eq!(sut.spare_capacity(), 2);
 
         sut.push(20).unwrap();
         assert_eq!(sut.len(), 2);
+        assert_eq!(sut.spare_capacity(), 1);
 
         sut.pop();
         assert_eq!(sut.len(), 1);
+        assert_eq!(sut.spare_capacity(), 2);
 
         sut.pop();
         assert_eq!(sut.len(), 0);
+        assert_eq!(sut.capacity(), 3);
+        assert_eq!(sut.spare_capacity(), 3);
     }
 
     #[test]
-    fn test_capacity() {
-        let sut = CapVec::<(), 4>::new();
+    fn test_capacity_tracks_created_backing_buffer() {
+        let mut sut = CapVec::<i32, 4>::new();
+        assert_eq!(sut.capacity(), 0);
+
+        sut.push(1).unwrap();
         assert_eq!(sut.capacity(), 4);
 
-        let sut = CapVec::<char, 16>::new();
-        assert_eq!(sut.capacity(), 16);
+        sut.clear();
+        assert_eq!(sut.capacity(), 4);
 
-        let sut = CapVec::<i64, 1>::new();
-        assert_eq!(sut.capacity(), 1);
+        sut.shrink_to_fit();
+        assert_eq!(sut.capacity(), 0);
     }
 
     #[test]
-    fn test_is_empty() {
+    fn test_max_capacity_returns_const_generic_bound() {
+        let sut = CapVec::<(), 4>::new();
+        assert_eq!(sut.max_capacity(), 4);
+
+        let sut = CapVec::<char, 16>::new();
+        assert_eq!(sut.max_capacity(), 16);
+
+        let sut = CapVec::<i64, 1>::new();
+        assert_eq!(sut.max_capacity(), 1);
+    }
+
+    #[test]
+    fn test_spare_capacity_tracks_remaining_buffer_slots() {
+        let mut sut = CapVec::<i32, 4>::new();
+        assert_eq!(sut.capacity(), 0);
+        assert_eq!(sut.spare_capacity(), 0);
+
+        sut.extend([1, 2, 3]);
+        assert_eq!(sut.capacity(), 4);
+        assert_eq!(sut.spare_capacity(), 1);
+
+        sut.push(4).unwrap();
+        assert_eq!(sut.spare_capacity(), 0);
+
+        sut.clear();
+        assert_eq!(sut.capacity(), 4);
+        assert_eq!(sut.spare_capacity(), 4);
+
+        sut.shrink_to_fit();
+        assert_eq!(sut.capacity(), 0);
+        assert_eq!(sut.spare_capacity(), 0);
+    }
+
+    #[test]
+    fn test_is_empty_tracks_length() {
         let mut sut = CapVec::<i32, 2>::new();
         assert!(sut.is_empty());
 
@@ -987,7 +1095,7 @@ mod tests {
     }
 
     #[test]
-    fn test_clear() {
+    fn test_clear_removes_all_elements_and_reuses_buffer() {
         let mut sut = CapVec::<Box<str>, 3>::new();
         sut.push("a".into()).unwrap();
         sut.push("b".into()).unwrap();
@@ -999,6 +1107,54 @@ mod tests {
 
         sut.push("c".into()).unwrap();
         assert_eq!(sut.as_slice(), &["c".into()]);
+    }
+
+    #[test]
+    fn test_shrink_to_fit_drops_buffer_when_empty() {
+        let mut sut = CapVec::<i32, 4>::new();
+        sut.extend([1, 2, 3]);
+        assert!(sut.buf.is_some());
+
+        sut.clear();
+        assert!(sut.buf.is_some());
+
+        sut.shrink_to_fit();
+        assert!(sut.buf.is_none());
+        assert_eq!(sut.len(), 0);
+        assert_eq!(sut.max_capacity(), 4);
+
+        sut.push(4).unwrap();
+        assert_eq!(sut.as_slice(), &[4]);
+        assert!(sut.buf.is_some());
+    }
+
+    #[test]
+    fn test_shrink_to_fit_preserves_non_empty_buffer() {
+        let mut sut = CapVec::<i32, 4>::new();
+        sut.extend([1, 2]);
+        let ptr = sut.buf.as_ref().unwrap().as_ptr();
+        let capacity = sut.capacity();
+        let spare_capacity = sut.spare_capacity();
+
+        sut.shrink_to_fit();
+
+        assert_eq!(sut.as_slice(), &[1, 2]);
+        assert_eq!(sut.capacity(), capacity);
+        assert_eq!(sut.spare_capacity(), spare_capacity);
+        assert_eq!(sut.buf.as_ref().unwrap().as_ptr(), ptr);
+    }
+
+    #[test]
+    fn test_shrink_to_fit_drops_empty_array_buffer() {
+        let mut sut = CapVec::from([(); 0]);
+        assert!(sut.buf.is_some());
+
+        sut.shrink_to_fit();
+
+        assert!(sut.buf.is_none());
+        assert_eq!(sut.capacity(), 0);
+        assert_eq!(sut.max_capacity(), 0);
+        assert_eq!(sut.spare_capacity(), 0);
     }
 
     #[test]
@@ -1057,7 +1213,7 @@ mod tests {
     }
 
     #[test]
-    fn test_as_slice() {
+    fn test_as_slice_returns_initialized_elements() {
         let mut sut = CapVec::<i32, 3>::new();
         sut.push(10).unwrap();
         sut.push(20).unwrap();
@@ -1068,7 +1224,7 @@ mod tests {
     }
 
     #[test]
-    fn test_as_mut_slice() {
+    fn test_as_mut_slice_allows_mutating_initialized_elements() {
         let mut sut = CapVec::<i32, 4>::new();
         sut.extend([1, 2, 3]);
 
@@ -1086,7 +1242,7 @@ mod tests {
     }
 
     #[test]
-    fn test_partially_fill_empty_vec_zst() {
+    fn test_extend_partially_fills_empty_zst_vector() {
         let mut sut = CapVec::<(), 4>::new();
         assert!(sut.is_empty());
         assert_eq!(sut.len(), 0);
@@ -1101,7 +1257,7 @@ mod tests {
     }
 
     #[test]
-    fn test_fill_empty_vec_zst() {
+    fn test_extend_fills_empty_zst_vector() {
         let mut sut = CapVec::<(), 4>::new();
         assert!(sut.is_empty());
         assert_eq!(sut.len(), 0);
@@ -1118,16 +1274,21 @@ mod tests {
     #[test]
     fn test_large_capacity_zst_does_not_need_stack_buffer() {
         let mut sut = CapVec::<(), { usize::MAX }>::new();
+        assert_eq!(sut.capacity(), 0);
+        assert_eq!(sut.max_capacity(), usize::MAX);
+        assert_eq!(sut.spare_capacity(), 0);
 
         sut.push(()).unwrap();
 
         assert_eq!(sut.len(), 1);
         assert_eq!(sut.capacity(), usize::MAX);
+        assert_eq!(sut.max_capacity(), usize::MAX);
+        assert_eq!(sut.spare_capacity(), usize::MAX - 1);
         assert_eq!(sut.as_slice(), [()]);
     }
 
     #[test]
-    fn test_extend_partially_filled_vec_zst() {
+    fn test_extend_appends_to_partially_filled_zst_vector() {
         let mut sut = CapVec::<(), 8>::new();
         assert!(sut.is_empty());
         assert_eq!(sut.len(), 0);
@@ -1156,7 +1317,7 @@ mod tests {
     }
 
     #[test]
-    fn test_extend_zero_capacity_vec() {
+    fn test_extend_zero_capacity_vector_returns_all_items() {
         let mut sut = CapVec::<(), 0>::new();
         assert!(sut.is_empty());
         assert_eq!(sut.len(), 0);
@@ -1170,7 +1331,7 @@ mod tests {
     }
 
     #[test]
-    fn test_push_and_insert_zero_capacity_vec() {
+    fn test_push_and_insert_zero_capacity_vector_return_uninserted_items() {
         let mut sut = CapVec::<i32, 0>::new();
 
         assert_eq!(sut.push(1), Err(1));
@@ -1181,7 +1342,7 @@ mod tests {
     }
 
     #[test]
-    fn test_insert() {
+    fn test_insert_places_elements_at_requested_index() {
         let mut sut: CapVec<i64, 6> = CapVec::new();
         assert_eq!(sut.len(), 0);
         assert!(sut.is_empty());
@@ -1230,7 +1391,7 @@ mod tests {
     }
 
     #[test]
-    fn test_push() {
+    fn test_push_appends_until_full() {
         let mut sut: CapVec<i64, 4> = CapVec::new();
         assert_eq!(sut.len(), 0);
         assert!(sut.is_empty());
@@ -1263,7 +1424,7 @@ mod tests {
     }
 
     #[test]
-    fn test_remove() {
+    fn test_remove_shifts_tail_left() {
         let mut sut: CapVec<i64, 6> = CapVec::new();
         assert_eq!(sut.len(), 0);
         assert!(sut.is_empty());
@@ -1313,7 +1474,7 @@ mod tests {
     }
 
     #[test]
-    fn test_pop() {
+    fn test_pop_removes_elements_from_back() {
         let mut sut: CapVec<i64, 4> = CapVec::new();
 
         let mut leftover = sut.extend(0..5);
@@ -1332,7 +1493,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mutability() {
+    fn test_index_mut_allows_mutating_elements() {
         let mut sut: CapVec<i64, 4> = CapVec::new();
 
         let mut leftover = sut.extend(0..5);
@@ -1353,7 +1514,7 @@ mod tests {
     }
 
     #[test]
-    fn test_get_on_empty_vec() {
+    fn test_get_on_empty_vector_returns_none() {
         let sut: CapVec<i64, 6> = CapVec::new();
         assert_eq!(sut.len(), 0);
         assert!(sut.is_empty());
@@ -1361,7 +1522,7 @@ mod tests {
     }
 
     #[test]
-    fn test_get_mut_on_empty_vec() {
+    fn test_get_mut_on_empty_vector_returns_none() {
         let mut sut: CapVec<i64, 6> = CapVec::new();
         assert_eq!(sut.len(), 0);
         assert!(sut.is_empty());
@@ -1369,7 +1530,7 @@ mod tests {
     }
 
     #[test]
-    fn test_comparison() {
+    fn test_comparison_matches_slice_behavior() {
         let sut: CapVec<i64, 4> = CapVec::from([0, 1, 2, 3]);
 
         assert_eq!(sut, sut);
@@ -1424,7 +1585,7 @@ mod tests {
     }
 
     #[test]
-    fn test_drain_partially() {
+    fn test_drain_partial_range_removes_items() {
         let mut sut = CapVec::<_, 8>::new();
         let mut leftover = sut.extend((0..8).map(Box::new));
         assert_eq!(leftover.next(), None);
@@ -1442,7 +1603,7 @@ mod tests {
     }
 
     #[test]
-    fn test_drain_from_both_ends() {
+    fn test_drain_yields_items_from_both_ends() {
         let mut sut = CapVec::<_, 8>::new();
         let mut leftover = sut.extend((0..8).map(Box::new));
         assert_eq!(leftover.next(), None);
@@ -1462,7 +1623,7 @@ mod tests {
     }
 
     #[test]
-    fn test_drain_empty_range() {
+    fn test_drain_empty_range_preserves_vector() {
         let mut sut = CapVec::from([1, 2, 3, 4]);
 
         let drained = sut.drain(2..2).collect::<Vec<_>>();
@@ -1473,7 +1634,7 @@ mod tests {
     }
 
     #[test]
-    fn test_drain_range_at_end() {
+    fn test_drain_tail_range_removes_items() {
         let mut sut = CapVec::from([1, 2, 3, 4]);
 
         let drained = sut.drain(2..4).collect::<Vec<_>>();
@@ -1551,7 +1712,7 @@ mod tests {
     }
 
     #[test]
-    fn test_drain_all() {
+    fn test_drain_full_range_removes_all_items() {
         let mut sut = CapVec::<_, 8>::new();
         let mut leftover = sut.extend((0..8).map(Box::new));
         assert_eq!(leftover.next(), None);
@@ -1572,7 +1733,7 @@ mod tests {
     }
 
     #[test]
-    fn test_drain_partially_zst() {
+    fn test_drain_partial_range_zst_removes_items() {
         let mut sut = CapVec::<_, 8>::new();
         let mut leftover = sut.extend([(); 8]);
         assert_eq!(leftover.next(), None);
@@ -1590,7 +1751,7 @@ mod tests {
     }
 
     #[test]
-    fn test_drain_all_zst() {
+    fn test_drain_full_range_zst_removes_all_items() {
         let mut sut = CapVec::<_, 8>::new();
         let mut leftover = sut.extend([(); 8]);
         assert_eq!(leftover.next(), None);
@@ -1608,7 +1769,7 @@ mod tests {
     }
 
     #[test]
-    fn test_iter_empty() {
+    fn test_iter_empty_vector_yields_none() {
         let base = CapVec::<i32, 4>::new();
         let mut sut = base.iter();
         assert_eq!(sut.len(), 0);
@@ -1617,7 +1778,7 @@ mod tests {
     }
 
     #[test]
-    fn test_iter_basic_forward_iteration() {
+    fn test_iter_forward_iteration() {
         let mut base = CapVec::<i32, 5>::new();
         base.extend([10, 20, 30]);
 
@@ -1629,7 +1790,7 @@ mod tests {
     }
 
     #[test]
-    fn test_iter_clone() {
+    fn test_iter_clone_preserves_position() {
         let base = CapVec::<i32, 3>::from([1, 2, 3]);
         let mut sut1 = base.iter();
         let mut sut2 = sut1.clone();
@@ -1644,7 +1805,7 @@ mod tests {
     }
 
     #[test]
-    fn test_iter_collect() {
+    fn test_iter_collects_items_in_order() {
         let base = CapVec::<u8, 4>::from([5, 6, 7, 8]);
         let collected: Vec<_> = base.iter().copied().collect();
         assert_eq!(collected, [5, 6, 7, 8]);
@@ -1666,7 +1827,7 @@ mod tests {
     }
 
     #[test]
-    fn test_iter_fused_behaviour() {
+    fn test_iter_fused_behavior() {
         let base = CapVec::<i32, 3>::from([9, 8, 7]);
         let mut sut = base.iter();
         for _ in 0..3 {
@@ -1677,7 +1838,7 @@ mod tests {
     }
 
     #[test]
-    fn test_iter_len_consistency() {
+    fn test_iter_len_tracks_remaining_items() {
         let base = CapVec::<i32, 4>::from([10, 20, 30, 40]);
         let mut sut = base.iter();
         assert_eq!(sut.len(), 4);
@@ -1692,7 +1853,7 @@ mod tests {
     }
 
     #[test]
-    fn test_iter_mut_empty() {
+    fn test_iter_mut_empty_vector_yields_none() {
         let mut base = CapVec::<i32, 4>::new();
         let mut sut = base.iter_mut();
         assert_eq!(sut.len(), 0);
@@ -1701,7 +1862,7 @@ mod tests {
     }
 
     #[test]
-    fn test_iter_mut_forward_iteration_and_mutation() {
+    fn test_iter_mut_forward_iteration_allows_mutation() {
         let mut base = CapVec::<i32, 5>::new();
         base.extend([1, 2, 3]);
 
@@ -1724,7 +1885,7 @@ mod tests {
     }
 
     #[test]
-    fn test_iter_mut_backward_iteration_and_mutation() {
+    fn test_iter_mut_backward_iteration_allows_mutation() {
         let mut base = CapVec::<i32, 5>::new();
         base.extend([1, 2, 3]);
 
@@ -1735,7 +1896,7 @@ mod tests {
     }
 
     #[test]
-    fn test_iter_mut_double_ended_iteration_and_mutation() {
+    fn test_iter_mut_double_ended_iteration_allows_mutation() {
         let mut base = CapVec::<i32, 4>::from([1, 2, 3, 4]);
         let mut sut = base.iter_mut();
 
@@ -1751,7 +1912,7 @@ mod tests {
     }
 
     #[test]
-    fn test_iter_mut_vs_vec_iter_mut() {
+    fn test_iter_mut_matches_slice_iter_mut() {
         let mut base = CapVec::<u8, 4>::from([5, 6, 7, 8]);
         let mut v = [5, 6, 7, 8].to_vec();
 
@@ -1764,7 +1925,7 @@ mod tests {
     }
 
     #[test]
-    fn test_iter_mut_len_consistency() {
+    fn test_iter_mut_len_tracks_remaining_items() {
         let mut base = CapVec::<i32, 4>::from([10, 20, 30, 40]);
         let mut sut = base.iter_mut();
         assert_eq!(sut.len(), 4);
@@ -1792,7 +1953,7 @@ mod tests {
     }
 
     #[test]
-    fn test_into_iter_empty() {
+    fn test_into_iter_empty_vector_yields_none() {
         let base = CapVec::<i32, 4>::new();
         let mut sut = base.into_iter();
 
@@ -1802,7 +1963,7 @@ mod tests {
     }
 
     #[test]
-    fn test_into_iter_basic_forward_iteration() {
+    fn test_into_iter_forward_iteration() {
         let mut base = CapVec::<i32, 5>::new();
         base.extend([1, 2, 3]);
 
@@ -1827,7 +1988,7 @@ mod tests {
     }
 
     #[test]
-    fn test_into_iter_next_back_on_partially_filled_vec() {
+    fn test_into_iter_next_back_on_partially_filled_vector() {
         let mut base = CapVec::<i32, 5>::new();
         base.extend([1, 2, 3]);
 
@@ -1840,14 +2001,14 @@ mod tests {
     }
 
     #[test]
-    fn test_into_iter_collect() {
+    fn test_into_iter_collects_items_in_order() {
         let base = CapVec::<u8, 4>::from([5, 6, 7, 8]);
         let collected: Vec<_> = base.into_iter().collect();
         assert_eq!(collected, [5, 6, 7, 8]);
     }
 
     #[test]
-    fn test_into_iter_vs_vec_into_iter() {
+    fn test_into_iter_matches_vec_into_iter() {
         let base = CapVec::<i32, 4>::from([1, 2, 3, 4]);
         let v = [1, 2, 3, 4].to_vec();
 
@@ -1855,7 +2016,7 @@ mod tests {
     }
 
     #[test]
-    fn test_into_iter_len_consistency() {
+    fn test_into_iter_len_tracks_remaining_items() {
         let base = CapVec::<i32, 4>::from([10, 20, 30, 40]);
         let mut sut = base.into_iter();
         assert_eq!(sut.len(), 4);
@@ -1883,7 +2044,7 @@ mod tests {
     }
 
     #[test]
-    fn test_into_iter_double_ended_len_updates() {
+    fn test_into_iter_double_ended_iteration_updates_len() {
         let base = CapVec::<i32, 5>::from([1, 2, 3, 4, 5]);
         let mut sut = base.into_iter();
 
@@ -1902,7 +2063,7 @@ mod tests {
     }
 
     #[test]
-    fn test_into_iter_drop() {
+    fn test_into_iter_drop_drops_remaining_elements() {
         let base = CapVec::<Box<str>, 4>::from(["a", "b", "c", "d"].map(Box::from));
 
         let mut sut = base.into_iter();
@@ -1958,7 +2119,7 @@ mod tests {
     }
 
     #[test]
-    fn test_ref_into_iter_equals_iter() {
+    fn test_ref_into_iter_matches_iter() {
         let base = CapVec::from([0, 1, 2, 3]);
         assert!(base.iter().eq(&base));
 
@@ -1973,7 +2134,7 @@ mod tests {
     }
 
     #[test]
-    fn test_ref_mut_into_iter_equals_iter_mut() {
+    fn test_ref_mut_into_iter_matches_iter_mut() {
         let mut base = CapVec::from([0, 1, 2, 3]);
         assert!([0, 1, 2, 3].iter_mut().eq(&mut base));
 

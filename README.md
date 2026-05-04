@@ -4,19 +4,19 @@
 [![Docs.rs](https://img.shields.io/docsrs/cap_vec)](https://docs.rs/cap_vec)
 [![License](https://img.shields.io/crates/l/cap_vec.svg)](https://github.com/daddinuz/cap_vec/blob/main/LICENSE)
 
-A heap-backed, fixed-capacity vector for `no_std` environments.
+A heap-backed vector with fixed maximum capacity for `no_std` environments.
 
 `CapVec<T, N>` stores up to `N` values of type `T` contiguously in its backing
-buffer. Non-zero-sized buffers use heap storage. Unlike `Vec<T>`, its capacity
-is fixed at compile time and never grows after construction. Its logical length
-can still change dynamically from `0` to `N`.
+buffer. Non-zero-sized buffers use heap storage. Unlike `Vec<T>`, its maximum
+capacity is fixed at compile time and never grows after construction. Its
+logical length can still change dynamically from `0` to `N`.
 
 This is useful when a fixed upper bound is part of the program design, but a
 stack-allocated `[T; N]` would be too large or too inflexible.
 
 ## Features
 
-- Fixed capacity encoded in the const generic parameter `N`.
+- Fixed maximum capacity encoded in the const generic parameter `N`.
 - Heap-backed storage for non-zero-sized buffers, avoiding large stack arrays
   for large capacities.
 - `#![no_std]` compatible on targets that provide `alloc`.
@@ -24,7 +24,7 @@ stack-allocated `[T; N]` would be too large or too inflexible.
   first insertion.
 - No reallocations or growth after the fixed backing buffer exists.
 - Common vector operations: `push`, `pop`, `insert`, `remove`, `clear`,
-  `extend`, and `drain`.
+  `shrink_to_fit`, `extend`, and `drain`.
 - Slice access through `as_slice`, `as_mut_slice`, and `Deref<Target = [T]>`.
 - Front, back, and consuming iteration, including double-ended iterators.
 
@@ -37,7 +37,12 @@ full array with `CapVec::from([..])`.
 For non-zero-sized buffers, the allocation is for exactly `N` elements.
 Zero-sized buffers use a dangling non-null sentinel and do not allocate heap
 storage. Operations such as `clear` remove the initialized elements but keep the
-buffer available for later reuse.
+buffer available for later reuse. Calling `shrink_to_fit` on an empty vector
+drops the backing buffer and makes `capacity()` return `0` again.
+
+Use `max_capacity()` to get the fixed upper bound `N`. Use `capacity()` to get
+the currently-created backing buffer size, and `spare_capacity()` to get the
+remaining room in that buffer.
 
 `CapVec<T, 0>` is valid and can never hold an element.
 
@@ -48,13 +53,16 @@ use cap_vec::CapVec;
 
 let mut values = CapVec::<i32, 4>::new();
 assert!(values.is_empty());
-assert_eq!(values.capacity(), 4);
+assert_eq!(values.capacity(), 0);
+assert_eq!(values.max_capacity(), 4);
 
 values.push(10).unwrap();
 values.push(20).unwrap();
 values.push(30).unwrap();
 
 assert_eq!(values.as_slice(), &[10, 20, 30]);
+assert_eq!(values.capacity(), 4);
+assert_eq!(values.spare_capacity(), 1);
 
 values.insert(1, 15).unwrap();
 assert_eq!(values.as_slice(), &[10, 15, 20, 30]);
