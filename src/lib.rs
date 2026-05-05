@@ -223,11 +223,22 @@ impl<T, const N: usize> CapVec<T, N> {
     {
         let mut iter = iter.into_iter();
 
+        if self.len >= N {
+            return iter;
+        }
+
+        let ptr = self.buf.get_or_insert_with(new_uninit_buffer).as_mut_ptr();
+
         for _ in 0..N - self.len {
-            match iter.next() {
-                Some(element) => unsafe { self.push(element).unwrap_unchecked() },
-                None => break,
+            let Some(element) = iter.next() else {
+                break;
+            };
+
+            unsafe {
+                ptr.add(self.len).write(MaybeUninit::new(element));
             }
+
+            self.len += 1;
         }
 
         iter
@@ -1628,6 +1639,49 @@ mod tests {
         assert!(sut.is_empty());
         assert_eq!(sut.len(), 0);
         assert_eq!(sut.as_slice(), []);
+    }
+
+    #[test]
+    fn test_extend_preserves_initialized_elements_when_iterator_panics() {
+        struct PanicAfterTwo {
+            next_id: usize,
+            dropped: Rc<Cell<usize>>,
+        }
+
+        impl Iterator for PanicAfterTwo {
+            type Item = DropCounter;
+
+            fn next(&mut self) -> Option<Self::Item> {
+                if self.next_id == 2 {
+                    panic!("intentional extend iterator panic");
+                }
+
+                let item = drop_counter(self.next_id, &self.dropped);
+                self.next_id += 1;
+                Some(item)
+            }
+        }
+
+        let dropped = Rc::new(Cell::new(0));
+        let mut sut = CapVec::<_, 4>::new();
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            sut.extend(PanicAfterTwo {
+                next_id: 0,
+                dropped: Rc::clone(&dropped),
+            });
+        }));
+
+        assert!(result.is_err());
+        assert_eq!(dropped.get(), 0);
+        assert_eq!(sut.len(), 2);
+        assert_eq!(
+            sut.iter().map(|element| element.id).collect::<Vec<_>>(),
+            [0, 1]
+        );
+
+        drop(sut);
+        assert_eq!(dropped.get(), 2);
     }
 
     #[test]
