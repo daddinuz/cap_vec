@@ -320,6 +320,38 @@ impl<T, const N: usize> CapVec<T, N> {
         Some(element)
     }
 
+    /// Shortens the vector, keeping the first `len` elements and dropping the
+    /// rest.
+    ///
+    /// If `len` is greater than or equal to the current length, this has no
+    /// effect. The backing buffer, if present, is retained for later insertions.
+    ///
+    /// ```
+    /// use cap_vec::CapVec;
+    ///
+    /// let mut v = CapVec::<i32, 4>::new();
+    /// v.extend([1, 2, 3, 4]);
+    /// v.truncate(2);
+    /// assert_eq!(v.as_slice(), &[1, 2]);
+    ///
+    /// v.truncate(10);
+    /// assert_eq!(v.as_slice(), &[1, 2]);
+    /// ```
+    pub fn truncate(&mut self, len: usize) {
+        if len >= self.len {
+            return;
+        }
+
+        let old_len = self.len;
+        self.len = len;
+
+        if let Some(buf) = self.buf.as_mut() {
+            unsafe {
+                drop_initialized_range(buf.as_mut_ptr(), len..old_len);
+            }
+        }
+    }
+
     /// Removes and returns the element at `index`, shifting all following
     /// elements one slot to the left.
     ///
@@ -349,6 +381,43 @@ impl<T, const N: usize> CapVec<T, N> {
 
         unsafe {
             core::ptr::copy(ptr.add(index + 1), ptr.add(index), self.len - index);
+        }
+
+        Some(element)
+    }
+
+    /// Removes and returns the element at `index`, replacing it with the last
+    /// element.
+    ///
+    /// This is equivalent to [`alloc::vec::Vec::swap_remove`] except it returns
+    /// `None` instead of panicking when `index` is out of bounds, matching
+    /// [`remove`](Self::remove).
+    ///
+    /// The backing buffer, if present, is retained for later insertions.
+    ///
+    /// ```
+    /// use cap_vec::CapVec;
+    ///
+    /// let mut v = CapVec::<i32, 4>::new();
+    /// v.extend([10, 20, 30, 40]);
+    /// assert_eq!(v.swap_remove(1), Some(20));
+    /// assert_eq!(v.as_slice(), &[10, 40, 30]);
+    /// assert_eq!(v.swap_remove(3), None);
+    /// ```
+    pub fn swap_remove(&mut self, index: usize) -> Option<T> {
+        if index >= self.len {
+            return None;
+        }
+
+        debug_assert!(self.buf.is_some());
+        let buf = unsafe { self.buf.as_mut().unwrap_unchecked() };
+
+        self.len -= 1;
+        let element = unsafe { buf[index].assume_init_read() };
+
+        if index != self.len {
+            let last = unsafe { buf[self.len].assume_init_read() };
+            buf[index].write(last);
         }
 
         Some(element)
@@ -1753,6 +1822,92 @@ mod tests {
         assert_eq!(sut.len(), 0);
 
         assert_eq!(sut.remove(0), None);
+    }
+
+    #[test]
+    fn test_truncate_drops_tail_and_retains_buffer() {
+        let dropped = Rc::new(Cell::new(0));
+        let mut sut = CapVec::<_, 5>::from([
+            drop_counter(0, &dropped),
+            drop_counter(1, &dropped),
+            drop_counter(2, &dropped),
+            drop_counter(3, &dropped),
+            drop_counter(4, &dropped),
+        ]);
+        let capacity = sut.capacity();
+
+        sut.truncate(3);
+
+        assert_eq!(dropped.get(), 2);
+        assert_eq!(sut.len(), 3);
+        assert_eq!(sut.capacity(), capacity);
+        assert_eq!(
+            sut.iter().map(|element| element.id).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+
+        sut.truncate(5);
+        assert_eq!(dropped.get(), 2);
+        assert_eq!(sut.len(), 3);
+
+        sut.truncate(0);
+        assert_eq!(dropped.get(), 5);
+        assert!(sut.is_empty());
+        assert_eq!(sut.capacity(), capacity);
+    }
+
+    #[test]
+    fn test_truncate_empty_vector_is_noop() {
+        let mut sut = CapVec::<i32, 4>::new();
+
+        sut.truncate(0);
+        sut.truncate(10);
+
+        assert!(sut.is_empty());
+        assert_eq!(sut.capacity(), 0);
+    }
+
+    #[test]
+    fn test_swap_remove_replaces_item_with_last_element() {
+        let mut sut = CapVec::<i32, 5>::from([10, 20, 30, 40, 50]);
+
+        assert_eq!(sut.swap_remove(1), Some(20));
+        assert_eq!(sut.as_slice(), &[10, 50, 30, 40]);
+        assert_eq!(sut.len(), 4);
+
+        assert_eq!(sut.swap_remove(3), Some(40));
+        assert_eq!(sut.as_slice(), &[10, 50, 30]);
+        assert_eq!(sut.len(), 3);
+
+        assert_eq!(sut.swap_remove(3), None);
+        assert_eq!(sut.swap_remove(usize::MAX), None);
+        assert_eq!(sut.as_slice(), &[10, 50, 30]);
+    }
+
+    #[test]
+    fn test_swap_remove_drops_only_removed_value() {
+        let dropped = Rc::new(Cell::new(0));
+        let mut sut = CapVec::<_, 4>::from([
+            drop_counter(0, &dropped),
+            drop_counter(1, &dropped),
+            drop_counter(2, &dropped),
+            drop_counter(3, &dropped),
+        ]);
+
+        let removed = sut.swap_remove(1).unwrap();
+
+        assert_eq!(dropped.get(), 0);
+        assert_eq!(removed.id, 1);
+        assert_eq!(
+            sut.iter().map(|element| element.id).collect::<Vec<_>>(),
+            [0, 3, 2]
+        );
+
+        drop(removed);
+        assert_eq!(dropped.get(), 1);
+
+        drop(sut);
+        assert_eq!(dropped.get(), 4);
     }
 
     #[test]
