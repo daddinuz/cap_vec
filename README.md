@@ -135,6 +135,15 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 
 The CI also runs tests under [Miri](https://github.com/rust-lang/miri).
 
+## Benchmarks
+
+The benchmark suite compares common `CapVec` operations with `std::vec::Vec`
+using the same fixed capacity:
+
+```bash
+cargo bench --bench bench
+```
+
 ## License
 
 This crate is licensed under the MIT License. See [LICENSE](LICENSE) for details.

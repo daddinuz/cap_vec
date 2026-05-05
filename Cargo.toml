@@ -2,7 +2,7 @@
 name = "cap_vec"
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.85.1"
+rust-version = "1.86"
 authors = ["Davide Di Carlo <daddinuz@gmail.com>"]
 description = "A no_std heap-backed vector with fixed compile-time maximum capacity."
 license = "MIT"
@@ -12,4 +12,10 @@ homepage = "https://github.com/daddinuz/cap_vec"
 documentation = "https://docs.rs/cap_vec"
 keywords = ["array", "collections", "list", "vec", "heap"]
 categories = ["data-structures", "memory-management", "no-std"]
-include = ["Cargo.toml", "LICENSE", "README.md", "src/**/*.rs"]
+
+[dev-dependencies]
+criterion = "0.8"
+
+[[bench]]
+name = "bench"
+harness = false
