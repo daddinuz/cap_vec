@@ -117,7 +117,7 @@ or edit `Cargo.toml` manually:
 
 ```toml
 [dependencies]
-cap_vec = "0.2"
+cap_vec = "0.3"
 ```
 
 ## Safety and Verification
