@@ -26,7 +26,8 @@ stack-allocated `[T; N]` would be too large or too inflexible.
 - Common vector operations: `push`, `pop`, `insert`, `remove`, `clear`,
   `shrink_to_fit`, `extend`, and `drain`.
 - Slice access through `as_slice`, `as_mut_slice`, and `Deref<Target = [T]>`.
-- Front, back, and consuming iteration, including double-ended iterators.
+- Front, back, drain, and consuming iteration, including double-ended iterators
+  and remaining-item slice access where applicable.
 
 ## Allocation Model
 
@@ -75,18 +76,31 @@ assert_eq!(values.as_slice(), &[10, 15]);
 
 ## Draining
 
-`drain` removes a range and returns the removed elements. The source vector is
-updated when the iterator is dropped, even if the iterator is only partially
-consumed.
+`drain` accepts standard range bounds such as `..`, `start..`, `..end`,
+`start..end`, and inclusive end bounds. It removes the selected elements and
+returns them by value. The source vector is updated when the iterator is
+dropped, even if the iterator is only partially consumed.
 
 ```rust
 use cap_vec::CapVec;
 
 let mut values = CapVec::from([1, 2, 3, 4]);
-let removed: Vec<_> = values.drain(1..3).collect();
+let removed: Vec<_> = values.drain(1..).collect();
 
-assert_eq!(removed, [2, 3]);
-assert_eq!(values.as_slice(), &[1, 4]);
+assert_eq!(removed, [2, 3, 4]);
+assert_eq!(values.as_slice(), &[1]);
+```
+
+`Drain` and the consuming iterator expose their remaining items as slices.
+
+```rust
+use cap_vec::CapVec;
+
+let values = CapVec::from([1, 2, 3, 4]);
+let mut iter = values.into_iter();
+
+assert_eq!(iter.next(), Some(1));
+assert_eq!(iter.as_slice(), &[2, 3, 4]);
 ```
 
 ## Installation

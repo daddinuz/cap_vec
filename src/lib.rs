@@ -65,7 +65,7 @@ use core::alloc::Layout;
 use core::hash::Hash;
 use core::iter::FusedIterator;
 use core::mem::MaybeUninit;
-use core::ops::{Deref, DerefMut, Range};
+use core::ops::{Bound, Deref, DerefMut, Range, RangeBounds};
 use core::ptr::NonNull;
 use core::slice::{Iter, IterMut};
 
@@ -106,6 +106,50 @@ fn new_uninit_buffer<T, const N: usize>() -> Box<[MaybeUninit<T>; N]> {
     unsafe { Box::from_raw(ptr as *mut [MaybeUninit<T>; N]) }
 }
 
+unsafe fn drop_initialized_range<T>(ptr: *mut MaybeUninit<T>, range: Range<usize>) {
+    unsafe {
+        core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(
+            ptr.add(range.start) as *mut T,
+            range.len(),
+        ));
+    }
+}
+
+fn clone_into_uninit_buffer<T, const N: usize>(values: &[T]) -> Box<[MaybeUninit<T>; N]>
+where
+    T: Clone,
+{
+    let mut elements = new_uninit_buffer();
+
+    struct Guard<'a, T> {
+        elements: &'a mut [MaybeUninit<T>],
+        initialized: usize,
+    }
+
+    impl<T> Drop for Guard<'_, T> {
+        fn drop(&mut self) {
+            unsafe {
+                drop_initialized_range(self.elements.as_mut_ptr(), 0..self.initialized);
+            }
+        }
+    }
+
+    let mut guard = Guard {
+        elements: elements.as_mut_slice(),
+        initialized: 0,
+    };
+
+    for source in values {
+        guard.elements[guard.initialized].write(source.clone());
+        guard.initialized += 1;
+    }
+
+    guard.initialized = 0;
+    drop(guard);
+
+    elements
+}
+
 impl<T, const N: usize> From<[T; N]> for CapVec<T, N> {
     fn from(value: [T; N]) -> Self {
         let mut elements = new_uninit_buffer();
@@ -128,37 +172,7 @@ where
     fn clone(&self) -> Self {
         Self {
             len: self.len,
-            buf: (!self.is_empty()).then(|| {
-                let mut elements = new_uninit_buffer();
-
-                struct Guard<'a, T> {
-                    elements: &'a mut [MaybeUninit<T>],
-                    initialized: usize,
-                }
-
-                impl<T> Drop for Guard<'_, T> {
-                    fn drop(&mut self) {
-                        self.elements[..self.initialized]
-                            .iter_mut()
-                            .for_each(|element| unsafe { element.assume_init_drop() });
-                    }
-                }
-
-                let mut guard = Guard {
-                    elements: elements.as_mut_slice(),
-                    initialized: 0,
-                };
-
-                for source in self.as_slice() {
-                    guard.elements[guard.initialized].write(source.clone());
-                    guard.initialized += 1;
-                }
-
-                guard.initialized = 0;
-                drop(guard);
-
-                elements
-            }),
+            buf: (!self.is_empty()).then(|| clone_into_uninit_buffer(self.as_slice())),
         }
     }
 }
@@ -403,7 +417,9 @@ impl<T, const N: usize> CapVec<T, N> {
     ///
     /// # Panics
     ///
-    /// Panics if `range.start > range.end` or if `range.end > self.len()`.
+    /// Panics if the range start is greater than the range end, if the range
+    /// end exceeds `self.len()`, or if an excluded start or included end bound
+    /// overflows `usize`.
     ///
     /// # Leaking
     ///
@@ -417,15 +433,20 @@ impl<T, const N: usize> CapVec<T, N> {
     /// use cap_vec::CapVec;
     ///
     /// let mut v = CapVec::from([1, 2, 3]);
-    /// let u: Vec<_> = v.drain(1..v.len()).collect();
+    /// let u: Vec<_> = v.drain(1..).collect();
     /// assert_eq!(v.as_slice(), &[1]);
     /// assert_eq!(u, &[2, 3]);
     ///
     /// // A full range clears the vector, like `clear()` does
-    /// v.drain(0..v.len());
+    /// v.drain(..);
     /// assert_eq!(v.as_slice(), &[]);
     /// ```
-    pub fn drain(&mut self, range: Range<usize>) -> Drain<'_, T, N> {
+    pub fn drain<R>(&mut self, range: R) -> Drain<'_, T, N>
+    where
+        R: RangeBounds<usize>,
+    {
+        let range = drain_range(range, self.len);
+
         assert!(range.start <= range.end);
         assert!(range.end <= self.len);
 
@@ -478,10 +499,7 @@ impl<T, const N: usize> CapVec<T, N> {
 
         if let Some(buf) = self.buf.as_mut() {
             unsafe {
-                core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(
-                    buf.as_mut_ptr() as *mut T,
-                    len,
-                ));
+                drop_initialized_range(buf.as_mut_ptr(), 0..len);
             }
         }
     }
@@ -510,6 +528,22 @@ impl<T, const N: usize> CapVec<T, N> {
             self.buf = None;
         }
     }
+}
+
+fn drain_range(range: impl RangeBounds<usize>, len: usize) -> Range<usize> {
+    let start = match range.start_bound() {
+        Bound::Included(&index) => index,
+        Bound::Excluded(&index) => index.checked_add(1).expect("range start index overflow"),
+        Bound::Unbounded => 0,
+    };
+
+    let end = match range.end_bound() {
+        Bound::Included(&index) => index.checked_add(1).expect("range end index overflow"),
+        Bound::Excluded(&index) => index,
+        Bound::Unbounded => len,
+    };
+
+    start..end
 }
 
 impl<T, const N: usize> Deref for CapVec<T, N> {
@@ -702,6 +736,39 @@ pub struct Drain<'a, T, const N: usize> {
     original_len: usize,
 }
 
+impl<T, const N: usize> Drain<'_, T, N> {
+    /// Returns a shared slice of the removed elements that have not been yielded
+    /// yet.
+    ///
+    /// ```
+    /// use cap_vec::CapVec;
+    ///
+    /// let mut values = CapVec::from([1, 2, 3, 4]);
+    /// let mut drain = values.drain(1..);
+    ///
+    /// assert_eq!(drain.as_slice(), &[2, 3, 4]);
+    /// assert_eq!(drain.next(), Some(2));
+    /// assert_eq!(drain.as_slice(), &[3, 4]);
+    /// ```
+    pub fn as_slice(&self) -> &[T] {
+        self.vec.buf.as_ref().map_or(&[], |buf| unsafe {
+            core::slice::from_raw_parts(
+                buf.as_ptr().add(self.leftover_range.start) as *const T,
+                self.leftover_range.len(),
+            )
+        })
+    }
+}
+
+impl<T, const N: usize> core::fmt::Debug for Drain<'_, T, N>
+where
+    T: core::fmt::Debug,
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("Drain").field(&self.as_slice()).finish()
+    }
+}
+
 impl<'a, T, const N: usize> Iterator for Drain<'a, T, N> {
     type Item = T;
 
@@ -715,6 +782,35 @@ impl<'a, T, const N: usize> Iterator for Drain<'a, T, N> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.leftover_range.size_hint()
     }
+
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        let len = self.leftover_range.len();
+        let count = n.min(len);
+        let start = self.leftover_range.start;
+        self.leftover_range.start += count;
+
+        if count > 0 {
+            debug_assert!(self.vec.buf.is_some());
+            let buf = unsafe { self.vec.buf.as_mut().unwrap_unchecked() };
+
+            unsafe {
+                drop_initialized_range(buf.as_mut_ptr(), start..start + count);
+            }
+        }
+
+        (n < len).then(|| unsafe {
+            let index = self.leftover_range.next().unwrap_unchecked();
+            self.vec.buf.as_mut().unwrap_unchecked()[index].assume_init_read()
+        })
+    }
+
+    fn last(mut self) -> Option<Self::Item> {
+        self.next_back()
+    }
+
+    fn count(self) -> usize {
+        self.leftover_range.len()
+    }
 }
 
 impl<T, const N: usize> DoubleEndedIterator for Drain<'_, T, N> {
@@ -723,6 +819,29 @@ impl<T, const N: usize> DoubleEndedIterator for Drain<'_, T, N> {
         debug_assert!(self.vec.buf.is_some());
         let element = unsafe { self.vec.buf.as_mut().unwrap_unchecked()[index].assume_init_read() };
         Some(element)
+    }
+
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        let len = self.leftover_range.len();
+        let count = n.min(len);
+        self.leftover_range.end -= count;
+
+        if count > 0 {
+            debug_assert!(self.vec.buf.is_some());
+            let buf = unsafe { self.vec.buf.as_mut().unwrap_unchecked() };
+
+            unsafe {
+                drop_initialized_range(
+                    buf.as_mut_ptr(),
+                    self.leftover_range.end..self.leftover_range.end + count,
+                );
+            }
+        }
+
+        (n < len).then(|| unsafe {
+            let index = self.leftover_range.next_back().unwrap_unchecked();
+            self.vec.buf.as_mut().unwrap_unchecked()[index].assume_init_read()
+        })
     }
 }
 
@@ -768,10 +887,7 @@ impl<T, const N: usize> Drop for Drain<'_, T, N> {
 
         if let Some(buf) = guard.vec.buf.as_mut() {
             unsafe {
-                core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(
-                    buf.as_mut_ptr().add(self.leftover_range.start) as *mut T,
-                    self.leftover_range.len(),
-                ));
+                drop_initialized_range(buf.as_mut_ptr(), self.leftover_range.clone());
             }
         }
     }
@@ -810,13 +926,64 @@ impl<T, const N: usize> Default for IntoIter<T, N> {
 }
 
 impl<T, const N: usize> IntoIter<T, N> {
-    fn as_slice(&self) -> &[T] {
+    /// Returns a shared slice of the elements that have not been yielded yet.
+    ///
+    /// ```
+    /// use cap_vec::CapVec;
+    ///
+    /// let values = CapVec::from([1, 2, 3]);
+    /// let mut iter = values.into_iter();
+    ///
+    /// assert_eq!(iter.as_slice(), &[1, 2, 3]);
+    /// assert_eq!(iter.next(), Some(1));
+    /// assert_eq!(iter.as_slice(), &[2, 3]);
+    /// ```
+    pub fn as_slice(&self) -> &[T] {
         self.buf.as_ref().map_or(&[], |buf| unsafe {
             core::slice::from_raw_parts(
                 buf.as_ptr().add(self.alive.start) as *const T,
                 self.alive.len(),
             )
         })
+    }
+
+    /// Returns a mutable slice of the elements that have not been yielded yet.
+    ///
+    /// ```
+    /// use cap_vec::CapVec;
+    ///
+    /// let values = CapVec::from([1, 2, 3]);
+    /// let mut iter = values.into_iter();
+    ///
+    /// iter.as_mut_slice()[1] = 20;
+    /// assert_eq!(iter.collect::<Vec<_>>(), [1, 20, 3]);
+    /// ```
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        self.buf.as_mut().map_or(&mut [], |buf| unsafe {
+            core::slice::from_raw_parts_mut(
+                buf.as_mut_ptr().add(self.alive.start) as *mut T,
+                self.alive.len(),
+            )
+        })
+    }
+}
+
+impl<T, const N: usize> Clone for IntoIter<T, N>
+where
+    T: Clone,
+{
+    fn clone(&self) -> Self {
+        let values = self.as_slice();
+        let len = values.len();
+
+        if values.is_empty() {
+            return Self::default();
+        }
+
+        Self {
+            buf: Some(clone_into_uninit_buffer(values)),
+            alive: 0..len,
+        }
     }
 }
 
@@ -841,6 +1008,35 @@ impl<T, const N: usize> Iterator for IntoIter<T, N> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.alive.size_hint()
     }
+
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        let len = self.alive.len();
+        let count = n.min(len);
+        let start = self.alive.start;
+        self.alive.start += count;
+
+        if count > 0 {
+            debug_assert!(self.buf.is_some());
+            let buf = unsafe { self.buf.as_mut().unwrap_unchecked() };
+
+            unsafe {
+                drop_initialized_range(buf.as_mut_ptr(), start..start + count);
+            }
+        }
+
+        (n < len).then(|| unsafe {
+            let index = self.alive.next().unwrap_unchecked();
+            self.buf.as_mut().unwrap_unchecked()[index].assume_init_read()
+        })
+    }
+
+    fn last(mut self) -> Option<Self::Item> {
+        self.next_back()
+    }
+
+    fn count(self) -> usize {
+        self.alive.len()
+    }
 }
 
 impl<T, const N: usize> DoubleEndedIterator for IntoIter<T, N> {
@@ -848,6 +1044,26 @@ impl<T, const N: usize> DoubleEndedIterator for IntoIter<T, N> {
         let index = self.alive.next_back()?;
         debug_assert!(self.buf.is_some());
         Some(unsafe { self.buf.as_mut().unwrap_unchecked()[index].assume_init_read() })
+    }
+
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        let len = self.alive.len();
+        let count = n.min(len);
+        self.alive.end -= count;
+
+        if count > 0 {
+            debug_assert!(self.buf.is_some());
+            let buf = unsafe { self.buf.as_mut().unwrap_unchecked() };
+
+            unsafe {
+                drop_initialized_range(buf.as_mut_ptr(), self.alive.end..self.alive.end + count);
+            }
+        }
+
+        (n < len).then(|| unsafe {
+            let index = self.alive.next_back().unwrap_unchecked();
+            self.buf.as_mut().unwrap_unchecked()[index].assume_init_read()
+        })
     }
 }
 
@@ -863,10 +1079,7 @@ impl<T, const N: usize> Drop for IntoIter<T, N> {
     fn drop(&mut self) {
         if let Some(buf) = self.buf.as_mut() {
             unsafe {
-                core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(
-                    buf.as_mut_ptr().add(self.alive.start) as *mut T,
-                    self.alive.len(),
-                ));
+                drop_initialized_range(buf.as_mut_ptr(), self.alive.clone());
             }
         }
     }
@@ -885,6 +1098,24 @@ mod tests {
     use std::panic::catch_unwind;
 
     use super::CapVec;
+
+    struct DropCounter {
+        id: usize,
+        dropped: Rc<Cell<usize>>,
+    }
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.dropped.set(self.dropped.get() + 1);
+        }
+    }
+
+    fn drop_counter(id: usize, dropped: &Rc<Cell<usize>>) -> DropCounter {
+        DropCounter {
+            id,
+            dropped: Rc::clone(dropped),
+        }
+    }
 
     #[test]
     fn test_default_creates_empty_vector() {
@@ -1342,6 +1573,57 @@ mod tests {
     }
 
     #[test]
+    fn test_zero_capacity_non_zst_array_supports_empty_iterators() {
+        let mut sut = CapVec::<DropCounter, 0>::from([]);
+
+        assert_eq!(sut.capacity(), 0);
+        assert_eq!(sut.max_capacity(), 0);
+        assert!(sut.as_slice().is_empty());
+        assert_eq!(sut.drain(..).count(), 0);
+        assert_eq!(CapVec::<DropCounter, 0>::from([]).into_iter().count(), 0);
+    }
+
+    #[test]
+    fn test_drop_tracked_values_survive_mixed_shifts_drains_and_consumption() {
+        let dropped = Rc::new(Cell::new(0));
+        let mut sut = CapVec::<_, 6>::new();
+
+        assert!(sut.push(drop_counter(0, &dropped)).is_ok());
+        assert!(sut.push(drop_counter(1, &dropped)).is_ok());
+        assert!(sut.push(drop_counter(2, &dropped)).is_ok());
+        assert!(sut.push(drop_counter(3, &dropped)).is_ok());
+        assert!(sut.insert(2, drop_counter(4, &dropped)).is_ok());
+
+        let removed = sut.remove(1).unwrap();
+        assert_eq!(removed.id, 1);
+        drop(removed);
+        assert_eq!(dropped.get(), 1);
+
+        let mut drain = sut.drain(1..3);
+        let item = drain.next_back().unwrap();
+        assert_eq!(item.id, 2);
+        drop(item);
+        assert_eq!(dropped.get(), 2);
+
+        drop(drain);
+        assert_eq!(dropped.get(), 3);
+        assert_eq!(
+            sut.iter().map(|element| element.id).collect::<Vec<_>>(),
+            [0, 3]
+        );
+
+        assert!(sut.push(drop_counter(5, &dropped)).is_ok());
+        assert!(sut.insert(1, drop_counter(6, &dropped)).is_ok());
+
+        let ids = sut
+            .into_iter()
+            .map(|element| element.id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [0, 6, 3, 5]);
+        assert_eq!(dropped.get(), 7);
+    }
+
+    #[test]
     fn test_insert_places_elements_at_requested_index() {
         let mut sut: CapVec<i64, 6> = CapVec::new();
         assert_eq!(sut.len(), 0);
@@ -1642,6 +1924,170 @@ mod tests {
         assert_eq!(drained, [3, 4]);
         assert_eq!(sut.as_slice(), &[1, 2]);
         assert_eq!(sut.len(), 2);
+    }
+
+    #[test]
+    fn test_drain_accepts_all_range_bounds() {
+        use core::ops::Bound::{Excluded, Included};
+
+        let mut sut = CapVec::from([1, 2, 3, 4]);
+        assert_eq!(sut.drain(..).collect::<Vec<_>>(), [1, 2, 3, 4]);
+        assert_eq!(sut.as_slice(), &[]);
+
+        let mut sut = CapVec::from([1, 2, 3, 4]);
+        assert_eq!(sut.drain(2..).collect::<Vec<_>>(), [3, 4]);
+        assert_eq!(sut.as_slice(), &[1, 2]);
+
+        let mut sut = CapVec::from([1, 2, 3, 4]);
+        assert_eq!(sut.drain(..2).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(sut.as_slice(), &[3, 4]);
+
+        let mut sut = CapVec::from([1, 2, 3, 4]);
+        assert_eq!(sut.drain(1..=2).collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(sut.as_slice(), &[1, 4]);
+
+        let mut sut = CapVec::from([1, 2, 3, 4]);
+        assert_eq!(
+            sut.drain((Excluded(0), Included(2))).collect::<Vec<_>>(),
+            [2, 3]
+        );
+        assert_eq!(sut.as_slice(), &[1, 4]);
+    }
+
+    #[test]
+    fn test_drain_as_slice_tracks_remaining_items() {
+        let mut sut = CapVec::from([1, 2, 3, 4, 5]);
+        let mut drain = sut.drain(1..4);
+
+        assert_eq!(drain.as_slice(), &[2, 3, 4]);
+        assert_eq!(drain.next(), Some(2));
+        assert_eq!(drain.as_slice(), &[3, 4]);
+        assert_eq!(drain.next_back(), Some(4));
+        assert_eq!(drain.as_slice(), &[3]);
+    }
+
+    #[test]
+    fn test_drain_debug_formats_remaining_items() {
+        let mut sut = CapVec::from([1, 2, 3, 4]);
+        let mut drain = sut.drain(1..);
+
+        assert_eq!(format!("{drain:?}"), "Drain([2, 3, 4])");
+        assert_eq!(drain.next(), Some(2));
+        assert_eq!(format!("{drain:?}"), "Drain([3, 4])");
+        drain.for_each(drop);
+    }
+
+    #[test]
+    fn test_drain_debug_formats_empty_iterator() {
+        let mut sut = CapVec::from([1, 2, 3, 4]);
+        let drain = sut.drain(2..2);
+
+        assert_eq!(format!("{drain:?}"), "Drain([])");
+    }
+
+    #[test]
+    fn test_drain_nth_drops_skipped_items() {
+        let dropped = Rc::new(Cell::new(0));
+        let mut base = CapVec::<_, 5>::from([
+            drop_counter(0, &dropped),
+            drop_counter(1, &dropped),
+            drop_counter(2, &dropped),
+            drop_counter(3, &dropped),
+            drop_counter(4, &dropped),
+        ]);
+
+        let mut drain = base.drain(1..4);
+        let item = drain.nth(1).unwrap();
+
+        assert_eq!(dropped.get(), 1);
+        assert_eq!(item.id, 2);
+
+        drop(item);
+        assert_eq!(dropped.get(), 2);
+
+        drop(drain);
+        assert_eq!(dropped.get(), 3);
+        assert_eq!(
+            base.iter().map(|element| element.id).collect::<Vec<_>>(),
+            [0, 4]
+        );
+    }
+
+    #[test]
+    fn test_drain_nth_back_drops_skipped_items() {
+        let dropped = Rc::new(Cell::new(0));
+        let mut base = CapVec::<_, 5>::from([
+            drop_counter(0, &dropped),
+            drop_counter(1, &dropped),
+            drop_counter(2, &dropped),
+            drop_counter(3, &dropped),
+            drop_counter(4, &dropped),
+        ]);
+
+        let mut drain = base.drain(1..4);
+        let item = drain.nth_back(1).unwrap();
+
+        assert_eq!(dropped.get(), 1);
+        assert_eq!(item.id, 2);
+
+        drop(item);
+        assert_eq!(dropped.get(), 2);
+
+        drop(drain);
+        assert_eq!(dropped.get(), 3);
+        assert_eq!(
+            base.iter().map(|element| element.id).collect::<Vec<_>>(),
+            [0, 4]
+        );
+    }
+
+    #[test]
+    fn test_drain_last_drops_skipped_items_and_restores_tail() {
+        let dropped = Rc::new(Cell::new(0));
+        let mut base = CapVec::<_, 5>::from([
+            drop_counter(0, &dropped),
+            drop_counter(1, &dropped),
+            drop_counter(2, &dropped),
+            drop_counter(3, &dropped),
+            drop_counter(4, &dropped),
+        ]);
+
+        let item = base.drain(1..4).last().unwrap();
+
+        assert_eq!(dropped.get(), 2);
+        assert_eq!(item.id, 3);
+        assert_eq!(
+            base.iter().map(|element| element.id).collect::<Vec<_>>(),
+            [0, 4]
+        );
+
+        drop(item);
+        assert_eq!(dropped.get(), 3);
+
+        drop(base);
+        assert_eq!(dropped.get(), 5);
+    }
+
+    #[test]
+    fn test_drain_count_drops_remaining_items_and_restores_tail() {
+        let dropped = Rc::new(Cell::new(0));
+        let mut base = CapVec::<_, 5>::from([
+            drop_counter(0, &dropped),
+            drop_counter(1, &dropped),
+            drop_counter(2, &dropped),
+            drop_counter(3, &dropped),
+            drop_counter(4, &dropped),
+        ]);
+
+        assert_eq!(base.drain(1..4).count(), 3);
+        assert_eq!(dropped.get(), 3);
+        assert_eq!(
+            base.iter().map(|element| element.id).collect::<Vec<_>>(),
+            [0, 4]
+        );
+
+        drop(base);
+        assert_eq!(dropped.get(), 5);
     }
 
     #[test]
@@ -1998,6 +2444,190 @@ mod tests {
         assert_eq!(sut.next_back(), Some(2));
         assert_eq!(sut.next_back(), Some(1));
         assert_eq!(sut.next_back(), None);
+    }
+
+    #[test]
+    fn test_into_iter_as_slice_tracks_remaining_items() {
+        let base = CapVec::from([1, 2, 3, 4]);
+        let mut sut = base.into_iter();
+
+        assert_eq!(sut.as_slice(), &[1, 2, 3, 4]);
+        assert_eq!(sut.next(), Some(1));
+        assert_eq!(sut.as_slice(), &[2, 3, 4]);
+        assert_eq!(sut.next_back(), Some(4));
+        assert_eq!(sut.as_slice(), &[2, 3]);
+    }
+
+    #[test]
+    fn test_into_iter_as_mut_slice_allows_mutating_remaining_items() {
+        let base = CapVec::from([1, 2, 3, 4]);
+        let mut sut = base.into_iter();
+
+        assert_eq!(sut.next(), Some(1));
+        sut.as_mut_slice()
+            .iter_mut()
+            .for_each(|element| *element *= 10);
+
+        assert_eq!(sut.collect::<Vec<_>>(), [20, 30, 40]);
+    }
+
+    #[test]
+    fn test_into_iter_clone_preserves_remaining_items() {
+        let base = CapVec::from([1, 2, 3, 4]);
+        let mut sut = base.into_iter();
+        assert_eq!(sut.next(), Some(1));
+        assert_eq!(sut.next_back(), Some(4));
+
+        let clone = sut.clone();
+
+        assert_eq!(sut.collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(clone.collect::<Vec<_>>(), [2, 3]);
+    }
+
+    #[test]
+    fn test_into_iter_clone_drops_initialized_elements_when_later_clone_panics() {
+        struct PanicOnSecondClone {
+            alive: Rc<Cell<usize>>,
+            clone_calls: Rc<Cell<usize>>,
+        }
+
+        impl PanicOnSecondClone {
+            fn new(alive: Rc<Cell<usize>>, clone_calls: Rc<Cell<usize>>) -> Self {
+                alive.set(alive.get() + 1);
+                Self { alive, clone_calls }
+            }
+        }
+
+        impl Clone for PanicOnSecondClone {
+            fn clone(&self) -> Self {
+                let clone_calls = self.clone_calls.get() + 1;
+                self.clone_calls.set(clone_calls);
+
+                if clone_calls == 2 {
+                    panic!("intentional into_iter clone panic");
+                }
+
+                self.alive.set(self.alive.get() + 1);
+                Self {
+                    alive: Rc::clone(&self.alive),
+                    clone_calls: Rc::clone(&self.clone_calls),
+                }
+            }
+        }
+
+        impl Drop for PanicOnSecondClone {
+            fn drop(&mut self) {
+                self.alive.set(self.alive.get() - 1);
+            }
+        }
+
+        let alive = Rc::new(Cell::new(0));
+        let clone_calls = Rc::new(Cell::new(0));
+        let base = CapVec::<_, 2>::from([
+            PanicOnSecondClone::new(Rc::clone(&alive), Rc::clone(&clone_calls)),
+            PanicOnSecondClone::new(Rc::clone(&alive), Rc::clone(&clone_calls)),
+        ])
+        .into_iter();
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let _ = base.clone();
+        }));
+
+        assert!(result.is_err());
+        assert_eq!(alive.get(), 2);
+    }
+
+    #[test]
+    fn test_into_iter_debug_formats_empty_and_remaining_items() {
+        let base = CapVec::from([1, 2, 3, 4]);
+        let mut sut = base.into_iter();
+
+        assert_eq!(format!("{sut:?}"), "IntoIter([1, 2, 3, 4])");
+        assert_eq!(sut.next(), Some(1));
+        assert_eq!(sut.next_back(), Some(4));
+        assert_eq!(format!("{sut:?}"), "IntoIter([2, 3])");
+
+        while sut.next().is_some() {}
+        assert_eq!(format!("{sut:?}"), "IntoIter([])");
+    }
+
+    #[test]
+    fn test_into_iter_nth_drops_skipped_items() {
+        let dropped = Rc::new(Cell::new(0));
+        let base = CapVec::<_, 4>::from([
+            drop_counter(0, &dropped),
+            drop_counter(1, &dropped),
+            drop_counter(2, &dropped),
+            drop_counter(3, &dropped),
+        ]);
+
+        let mut sut = base.into_iter();
+        let item = sut.nth(2).unwrap();
+
+        assert_eq!(dropped.get(), 2);
+        assert_eq!(item.id, 2);
+
+        drop(item);
+        assert_eq!(dropped.get(), 3);
+
+        drop(sut);
+        assert_eq!(dropped.get(), 4);
+    }
+
+    #[test]
+    fn test_into_iter_nth_back_drops_skipped_items() {
+        let dropped = Rc::new(Cell::new(0));
+        let base = CapVec::<_, 4>::from([
+            drop_counter(0, &dropped),
+            drop_counter(1, &dropped),
+            drop_counter(2, &dropped),
+            drop_counter(3, &dropped),
+        ]);
+
+        let mut sut = base.into_iter();
+        let item = sut.nth_back(2).unwrap();
+
+        assert_eq!(dropped.get(), 2);
+        assert_eq!(item.id, 1);
+
+        drop(item);
+        assert_eq!(dropped.get(), 3);
+
+        drop(sut);
+        assert_eq!(dropped.get(), 4);
+    }
+
+    #[test]
+    fn test_into_iter_last_drops_skipped_items() {
+        let dropped = Rc::new(Cell::new(0));
+        let base = CapVec::<_, 4>::from([
+            drop_counter(0, &dropped),
+            drop_counter(1, &dropped),
+            drop_counter(2, &dropped),
+            drop_counter(3, &dropped),
+        ]);
+
+        let item = base.into_iter().last().unwrap();
+
+        assert_eq!(dropped.get(), 3);
+        assert_eq!(item.id, 3);
+
+        drop(item);
+        assert_eq!(dropped.get(), 4);
+    }
+
+    #[test]
+    fn test_into_iter_count_drops_remaining_items() {
+        let dropped = Rc::new(Cell::new(0));
+        let base = CapVec::<_, 4>::from([
+            drop_counter(0, &dropped),
+            drop_counter(1, &dropped),
+            drop_counter(2, &dropped),
+            drop_counter(3, &dropped),
+        ]);
+
+        assert_eq!(base.into_iter().count(), 4);
+        assert_eq!(dropped.get(), 4);
     }
 
     #[test]
