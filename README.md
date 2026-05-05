@@ -21,10 +21,12 @@ stack-allocated `[T; N]` would be too large or too inflexible.
   for large capacities.
 - `#![no_std]` compatible on targets that provide `alloc`.
 - Lazy buffer creation for `CapVec::new`; non-zero-sized buffers allocate on
-  first insertion.
+  the first successful `push`, `insert`, or `extend`.
 - No reallocations or growth after the fixed backing buffer exists.
 - Common vector operations: `push`, `pop`, `insert`, `remove`, `clear`,
-  `shrink_to_fit`, `extend`, and `drain`.
+  `truncate`, `swap_remove`, `shrink_to_fit`, `extend`, and `drain`.
+- Capacity inspection through `capacity`, `max_capacity`, and
+  `spare_capacity`.
 - Slice access through `as_slice`, `as_mut_slice`, and `Deref<Target = [T]>`.
 - Front, back, drain, and consuming iteration, including double-ended iterators
   and remaining-item slice access where applicable.
@@ -32,8 +34,8 @@ stack-allocated `[T; N]` would be too large or too inflexible.
 ## Allocation Model
 
 `CapVec::new` creates an empty vector without allocating. The backing buffer is
-created on the first successful `push` or `insert`, or when constructing from a
-full array with `CapVec::from([..])`.
+created on the first successful `push`, `insert`, or `extend`, or when
+constructing from a full array with `CapVec::from([..])`.
 
 For non-zero-sized buffers, the allocation is for exactly `N` elements.
 Zero-sized buffers use a dangling non-null sentinel and do not allocate heap
@@ -129,8 +131,7 @@ iteration. Useful verification commands are:
 
 ```bash
 cargo test
-cargo clippy --all-targets -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+cargo +nightly miri test
 ```
 
 The CI also runs tests under [Miri](https://github.com/rust-lang/miri).

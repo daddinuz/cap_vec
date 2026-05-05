@@ -16,10 +16,10 @@
 //!
 //! `CapVec::new` creates an empty vector without allocating. The backing buffer
 //! is created on the first successful [`push`](CapVec::push),
-//! [`insert`](CapVec::insert), or when constructing from a full array. For
-//! non-zero-sized buffers this allocates heap storage for exactly `N` elements;
-//! zero-sized buffers use a dangling non-null sentinel. The buffer is reused
-//! by operations such as [`clear`](CapVec::clear). Use
+//! [`insert`](CapVec::insert), [`extend`](CapVec::extend), or when constructing
+//! from a full array. For non-zero-sized buffers this allocates heap storage for
+//! exactly `N` elements; zero-sized buffers use a dangling non-null sentinel.
+//! The buffer is reused by operations such as [`clear`](CapVec::clear). Use
 //! [`shrink_to_fit`](CapVec::shrink_to_fit) on an empty vector to drop the
 //! backing buffer.
 //!
